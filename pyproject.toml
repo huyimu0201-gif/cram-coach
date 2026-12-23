@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cram-coach"
+version = "1.0.0"
+requires-python = ">=3.11"
+description = "Local-first exam practice with page citations"
+license = {text="MIT"}
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+documents = ["pypdfium2", "Pillow", "pypdf", "python-docx", "python-pptx"]
+
+[project.scripts]
+cram-coach = "cram_coach.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cram_coach*"]
+
+[tool.setuptools.package-data]
+cram_coach = ["static/*", "demo/*/*"]

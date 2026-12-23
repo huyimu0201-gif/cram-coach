@@ -1,0 +1,3 @@
+# Architecture
+Python 3.11+, offline standard library, SQLite WAL per-request connections. FTS5 trigram is required. Pages carry provenance and questions link to pages. Per-course current step and attempts persist across clients. Import and search live separately from teaching, providers, HTTP and static UI. Only explicit user actions may send a task to a configured model. Raw local paths and study data stay outside version control.
+Flat YAML scalars cover the sampled format. Configurable regexes and mappings are trusted local configuration. Source collections are separate from the writable data directory. No built-in OCR, embeddings, cloud sync or frontend build.

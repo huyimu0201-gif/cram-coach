@@ -1,0 +1,7 @@
+Independent implementation. No upstream source or assets bundled.
+Teaching mechanics and progress conventions: https://github.com/ZeKaiNie/universal-examprep-skill (MIT, copyright 2026 ZeKaiNie).
+Guided learning, quizzes and provider settings: https://github.com/HKUDS/DeepTutor (Apache-2.0, copyright 2025 Data Intelligence Lab, The University of Hong Kong).
+Interaction references on GitHub (design ideas only)
+MIT: emilkowalski/skills, dip/cmdk, emilkowalski/sonner, barvian/number-flow, Jakubantalik/thinking-orbs, ibelick/prompt-kit, assistant-ui/assistant-ui.
+Apache-2.0: vercel/streamdown.
+AGPL-3.0: siteboon/claudecodeui, midday-ai/midday.

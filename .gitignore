@@ -1,0 +1,15 @@
+gemini-*.md
+*.db*
+*.sqlite*
+*.toml.local
+config.toml
+.env*
+*.egg-info/
+__pycache__/
+.*cache/
+.venv/
+dist/
+build/
+*.zip
+*.log
+*.pyc
