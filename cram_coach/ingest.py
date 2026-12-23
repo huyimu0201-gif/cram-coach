@@ -19,7 +19,7 @@ BLOCKED = set(
 )
 PAGE = r"^##[ \t]+(?:第[ \t]*(\d+)[ \t]*页|Page[ \t]+(\d+))[^\n]*$"
 RULES = {
-    "question": r"^(?:题干|题目|问题|Q(?:uestion)?\b|(?:第\s*)?\d{1,5}(?:题|[.、．)）]))\s*[:：]?\s*(.*)",
+    "question": r"^(?:(?:题干|题目|问题|Q(?:uestion)?\b)\s*[:：]|(?:第\s*)?\d{1,5}(?:题|[.、．)）]))\s*[:：]?\s*(.*)",
     "option": r"^([A-H])\s*[.、．)）:：]\s*(.+)",
     "answer": r"^(?:【?(?:参考|标准|正确)?答案】?|Answer)\s*[:：]?\s*(.*)",
     "analysis": r"^(?:【?(?:答案)?解析】?|解答|Explanation|Analysis)\s*[:：]?\s*(.*)",
@@ -144,7 +144,12 @@ def table_questions(lines):
             header = None
             continue
         row = cells(line)
-        if any(re.fullmatch(r"(?:标准|正确|参考)?答案|Answer", x, re.I) for x in row):
+        if any(
+            re.fullmatch(r"(?:标准|正确|参考)?答案|Answer", x, re.I) for x in row
+        ) or (
+            any(re.fullmatch("题干|题目|问题|question|stem", x, re.I) for x in row)
+            and any(re.fullmatch("(?:选项)?A|选项", x, re.I) for x in row)
+        ):
             header = row
             continue
         if (
@@ -183,7 +188,12 @@ def questions(body, rules, bank):
         return rows
     item = None
     field = 0
-    for line in lines + [""]:
+
+    def finish():
+        if item and item[0] and (bank or item[1] or item[2]):
+            rows.append(tuple("\n".join(lines).strip() for lines in item))
+
+    for line in lines:
         if not line:
             continue
         for name in ("analysis", "answer", "option", "question"):
@@ -191,26 +201,21 @@ def questions(body, rules, bank):
                 break
         else:
             if item:
-                item[field] = (item[field] + "\n" + line).strip()
+                item[field].append(line)
             continue
         if name == "question":
-            if item and item[0] and (bank or item[1] or item[2]):
-                rows.append(tuple(item))
-            item = [match[1], "", "", ""]
+            finish()
+            item = [[match[1]] if match[1] else [], [], [], []]
             field = 0
         elif item:
             field = {"option": 1, "answer": 2, "analysis": 3}[name]
             value = line if field == 1 else match[1]
-            item[field] = (item[field] + "\n" + value).strip()
-    if item and item[0] and (bank or item[1] or item[2]):
-        rows.append(tuple(item))
+            item[field].append(value)
+    finish()
     return rows
 
 
 def anchor_for(body, template, title, cfg):
-    explicit = re.search(r"(?im)^\s*(?:Anchor|锚点)\s*[:：]\s*(.+)$", body)
-    if explicit:
-        return explicit[1][:240]
     defaults = {
         "stem_formula": r"=|公式|定理|theorem|∑|≈",
         "domain_anchor": r"第.{1,8}条|GB[-/ ]|步骤|命令|→|流程|rule|command",
@@ -339,7 +344,11 @@ def ingest(db, root, course, config=None, *, safe=False):
                 (course, str(root), rel, digest),
             ).lastrowid
             stats["files"] += 1
-            title = meta["title"] or path.stem
+            title = (
+                meta["title"]
+                or Path(meta["source"].replace("\\", "/")).stem
+                or path.stem
+            )
             ocr = int(
                 meta["ocr"].lower()
                 not in {"", "false", "0", "no", "否", "none", "null"}
@@ -351,11 +360,18 @@ def ingest(db, root, course, config=None, *, safe=False):
                     issue("low_density")
                     stats["ocr"] += 1
                 counts = Counter(
-                    l.strip() for l in text.splitlines() if len(l.strip()) >= 12
+                    line.strip()
+                    for line in text.splitlines()
+                    if len(line.strip()) >= 12
                 )
-                if (len(compact) >= 40 and compact in (compact + compact)[1:-1]) or max(
-                    counts.values(), default=0
-                ) >= 4:
+                duplicated = sum(
+                    len(line) * (count - 1)
+                    for line, count in counts.items()
+                    if count >= 4
+                )
+                if (
+                    len(compact) >= 40 and compact in (compact + compact)[1:-1]
+                ) or duplicated > len(text) / 2:
                     issue("repeated_layer")
                     continue
                 explicit = re.search(r"(?im)^\s*(?:Anchor|锚点)\s*[:：]\s*(.+)$", text)
@@ -381,4 +397,16 @@ def ingest(db, root, course, config=None, *, safe=False):
                 )
                 stats["pages"] += 1
                 stats["questions"] += len(quiz)
+    if stats["questions"]:
+        db.execute(
+            """
+            WITH counts AS MATERIALIZED (
+                SELECT id, count(*) OVER (PARTITION BY stem,options) AS appearances
+                FROM questions WHERE course=? AND parent IS NULL AND label=''
+            )
+            UPDATE questions SET frequency=appearances
+            FROM counts WHERE questions.id=counts.id
+        """,
+            (course,),
+        )
     return stats

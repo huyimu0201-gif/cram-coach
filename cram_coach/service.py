@@ -1,0 +1,148 @@
+"""Shared application boundary. Each command owns a transaction."""
+
+from pathlib import Path
+from datetime import date
+import threading
+from contextlib import closing
+from .db import connect, config
+from .ingest import ingest
+from .search import page, search
+
+
+def setup(db, course, args):
+    if not course.strip() or len(course) > 120 or not course.isprintable():
+        raise ValueError("Invalid course")
+    db.execute("INSERT OR IGNORE INTO courses(name) VALUES (?)", (course,))
+    for key in ("template", "exam", "mode", "weights"):
+        if key not in args:
+            continue
+        value = args[key]
+        if key == "template" and value not in ("stem_formula", "domain_anchor"):
+            raise ValueError("Unknown template")
+        if key == "mode" and value not in ("open", "closed"):
+            raise ValueError("Invalid exam mode")
+        if key == "exam" and value:
+            date.fromisoformat(value)
+        db.execute(f"UPDATE courses SET {key}=? WHERE name=?", (value, course))
+
+
+def handle(data, action, course="", **args):
+    from . import providers
+
+    if action == "settings":
+        return providers.settings(data)
+    if action == "save":
+        return providers.save(data, args["values"])
+    if action == "doctor":
+        return providers.doctor()
+    with closing(connect(data)) as db, db:
+        if action == "courses":
+            return dict(
+                courses=[
+                    dict(r)
+                    for r in db.execute(
+                        "SELECT name,mode,exam,template,weights FROM courses ORDER BY name"
+                    )
+                ]
+            )
+        if action == "demo":
+            from .demo_data import demo
+
+            db.execute("BEGIN IMMEDIATE")
+            return demo(db)
+        if action in ("ingest", "setup"):
+            db.execute("BEGIN IMMEDIATE")
+            setup(db, course, args)
+            if action == "setup":
+                return dict(ok=True)
+            if not args.get("path"):
+                raise ValueError("Choose a source folder")
+            root = Path(args["path"]).expanduser()
+            if (
+                not root.is_dir()
+                or Path(data).resolve().is_relative_to(root.resolve())
+                or root.resolve().is_relative_to(Path(data).resolve())
+            ):
+                raise ValueError("Use separate source and data folders")
+            return ingest(db, root, course, config(data), safe=args.get("safe", False))
+        if action == "search":
+            rows = search(db, course, args["query"])
+            if not rows:
+                raise LookupError("未覆盖 / No coverage")
+            return dict(results=rows)
+        if action == "page":
+            return page(db, course, int(args["id"]))
+        if action == "info":
+            anchors = [
+                dict(r)
+                for r in db.execute(
+                    "SELECT min(id) id,anchor,filename,num FROM pages WHERE course=? AND anchor!='' GROUP BY anchor ORDER BY id LIMIT 200",
+                    (course,),
+                )
+            ]
+            issues = dict(
+                db.execute(
+                    "SELECT reason,count(*) FROM issues WHERE course=? GROUP BY reason",
+                    (course,),
+                )
+            )
+            return dict(anchors=anchors, issues=issues)
+        if action == "issues":
+            return dict(
+                issues=[
+                    dict(r)
+                    for r in db.execute(
+                        "SELECT path,reason FROM issues WHERE course=?", (course,)
+                    )
+                ]
+            )
+        from .engine import study
+
+        db.execute("BEGIN IMMEDIATE")
+        if not db.execute(
+            "select name from courses where name=?", (course,)
+        ).fetchone():
+            raise LookupError("Unknown course")
+        return study(db, course, action, **args)
+
+
+def model(data, task, course="", cancel=None, **kwargs):
+    from . import providers
+
+    event = cancel or threading.Event()
+    if task == "doctor":
+        return providers.doctor()
+    if task in ("test", "test_light"):
+        material = {}
+    else:
+        if task not in ("bridge", "explain", "grade", "variant", "rubric", "diagnose"):
+            raise ValueError("Invalid task")
+        state = handle(data, "status", course)
+        if state["step"] < 4:
+            raise ValueError("Submit intuition first")
+        material = {
+            k: state.get(k)
+            for k in (
+                "stem",
+                "options",
+                "label",
+                "cite",
+                "intuition",
+                "derivation",
+                "anchor",
+                "answer",
+                "feedback",
+                "status",
+            )
+        }
+        if task in ("grade", "rubric", "variant") and state["step"] < 5:
+            raise ValueError("Grade first")
+        if state["step"] >= 5:
+            with closing(connect(data)) as db:
+                row = db.execute(
+                    "SELECT response FROM attempts WHERE qid=? ORDER BY id DESC LIMIT 1",
+                    (state["id"],),
+                ).fetchone()
+                if row:
+                    material["response"] = row[0]
+    return providers.run(data, task, material, event)
