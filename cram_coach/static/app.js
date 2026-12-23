@@ -1,4 +1,5 @@
-import {$,lang,t,el,box,text,row,stack,btn,modal,input,select,api,toast,number,dialog,code} from './ui.js'
+import {commands,composer,icon,tool,searchHint} from './components.js'
+import {$,lang,t,el,box,text,row,stack,btn,modal,input,select,api,toast,number,dialog} from './ui.js'
 import {settings,job} from './models.js'
 let course=localStorage.course||'',courses=[],info,state,current,tab=0
 const main=$('main')
@@ -9,14 +10,19 @@ const label=(s,node)=>el('label','',s,node)
 const modes={closed:t('闭卷','Closed book'),open:t('开卷','Open book')}
 const steps=t(['读题与已知条件','关键词映射','第一眼预判','逐步推导','批改与回验','考场表述'],['Read the question','Map keywords','First intuition','Derive step by step','Grade & compare','Exam wording'])
 function toolbar(){
-  $('#tools').replaceChildren(
-    btn(t('⌕  搜索课程与锚点   Ctrl K','⌕  Search   Ctrl K'),palette),
-    btn(t('＋ 导入','＋ Import'),()=>wizard()),
-    btn(t('模型设置','Providers'),settings),
-    btn(lang==='zh'?'EN':'中文',()=>{localStorage.lang=t('en','zh');location.reload()}),
-    btn(document.documentElement.classList.contains('dark')?'☀':'☾',()=>{
-      localStorage.theme=document.documentElement.classList.toggle('dark')?'dark':'light';toolbar()
-    }))
+  const dark=document.documentElement.classList.contains('dark')
+  const theme=btn(icon(dark?'sun':'moon'),()=>{
+    localStorage.theme=document.documentElement.classList.toggle('dark')?'dark':'light'
+    toolbar()
+  })
+  theme.title=dark?t('切换浅色','Light mode'):t('切换深色','Dark mode')
+  theme.setAttribute('aria-label',theme.title)
+  const find=tool('search',t('搜索课程与锚点','Find courses & anchors'),palette,'search')
+  find.append(searchHint())
+  find.setAttribute('aria-label',t('搜索课程与锚点','Find courses & anchors'))
+  $('#tools').replaceChildren(find,tool('add',t('导入','Import'),()=>wizard()),
+    tool('model',t('模型设置','Providers'),settings),
+    btn(lang==='zh'?'EN':'中文',()=>{localStorage.lang=t('en','zh');location.reload()}),theme)
 }
 async function demo(){
   await api('demo')
@@ -57,21 +63,42 @@ async function load(next=course){
 async function move(action='next',params={}){
   state=await call(action,params)
   tab=0;draw()
+  if([3,4].includes(state.step))$('.composer textarea').focus({preventScroll:true})
+  const currentStep=$('.step.active')
+  if(currentStep.getBoundingClientRect().bottom>innerHeight||currentStep.getBoundingClientRect().top<0)currentStep.scrollIntoView({block:'nearest'})
 }
 function draw(){
   const s=state
   const picker=select(Object.fromEntries(courses.map(x=>[x.name,x.name])),course)
   picker.onchange=()=>load(picker.value).catch(e=>toast(e.message))
-  const header=box('bar',row(picker,btn(t('考试设置','Exam settings'),()=>wizard(true),'link')),
-    row(text(s.sprint?t('极速冲刺','Sprint'):t('距考试','Exam in'),'muted'),number(s.days??'—',t(' 天',' d')),text(t('平均分','Mean'),'muted'),number(s.score,'%'),btn(t('错题 ','Mistakes ')+s.mistakes,heat),btn(t('小抄 ↗','Sheet ↗'),sheet)))
-  const left=el('article'),right=el('article','pad')
-  const stages=box('stack',box('bar',el('h2','',t('练习向导','Study guide')),text((s.step||0)+' / 6','eyebrow')))
+  picker.setAttribute('aria-label',t('切换课程','Switch course'))
+  const infoLine=[modes[current.mode],current.exam,current.weights].filter(Boolean).join('  ·  ')
+  const stat=(name,title,value)=>box('stat',box('row',icon(name),text(title)),value)
+  const header=box('summary',
+    box('course',box('row',picker,btn(t('考试设置','Exam settings'),()=>wizard(true),'link')),text(infoLine)),
+    box('stats',stat('date',s.sprint?t('极速冲刺','Sprint'):t('距考试','Exam in'),number(s.days??'—',t(' 天',' d'),'days')),
+      stat('chart',t('平均分','Mean'),number(s.score,'%','mean')),
+      btn(stat('retry',t('错题','Mistakes'),number(s.mistakes,'','errors')),heat,'mistakes')),
+    tool('print',t('小抄','Sheet'),sheet,'sheet'))
+  const left=el('article','paper'),right=el('article','pad guide')
+  const focus=btn('',()=>{
+    document.body.classList.toggle('focus')
+    updateFocus()
+  },'link')
+  function updateFocus(){
+    const on=document.body.classList.contains('focus')
+    focus.replaceChildren(icon(on?'back':'focus'),on?t('退出专注','Exit focus'):t('专注','Focus'))
+    focus.setAttribute('aria-pressed',on)
+  }
+  updateFocus()
+  const track=box('track',...steps.map((_,i)=>box(i<s.step?'filled':'')))
+  const stages=box('stack',box('bar',row(el('h2','',t('练习向导','Study guide')),text((s.step||0)+' / 6','eyebrow')),focus),track)
   const list=box('')
   steps.forEach((name,i)=>{
     const n=i+1,active=n===(s.step||1)
     const details=stack(el('h3','',name))
-    const item=box('step '+(active?'active':n<s.step?'done':''),box('circle',n<s.step?'✓':String(n)),details)
-    if(active)details.append(...controls(s))
+    const item=box('step '+(active?'active':n<s.step?'done':''),box('circle',n<s.step?icon('check'):String(n)),details)
+    if(active){item.setAttribute('aria-current','step');details.append(...controls(s))}
     else if(n===3&&s.step>3)details.append(text(s.intuition,'muted'))
     else if(n===2&&s.step>2)details.append(text(s.keywords.join(' · '),'muted'))
     list.append(item)
@@ -82,7 +109,7 @@ function draw(){
     stages.append(row(task,btn(t('请求模型','Ask model'),()=>job(task.value,course)),btn(t('离线桥接','Offline bridge'),()=>job('bridge',course),'link')))
   }
   right.append(stages)
-  main.replaceChildren(header,box('bar strip',text(s.status),btn(t('导入台账','Import ledger'),ledger,'link')),box('grid',left,right))
+  main.replaceChildren(header,box('bar strip',text(s.status),tool('page',t('导入台账','Import ledger'),ledger,'link')),box('grid',left,right))
   source(left,s)
 }
 function controls(s){
@@ -92,12 +119,8 @@ function controls(s){
   if(s.step===2)return [row(...s.keywords.map(k=>box('chip',k))),next(t('写下预判 →','Make a prediction →'))]
   if(s.step===3||s.step===4){
     const predict=s.step===3
-    const area=input('',predict?t('不用公式，用一句话描述你的预判。','Predict in words, without formulas.'):t('写出你的答案和关键步骤','Your answer and reasoning'),'area')
-    return [...s.derivation.map(x=>text(x,'note')),area,row(btn(predict?t('提交预判，解锁推导','Unlock reasoning'):t('提交批改','Check answer'),async()=>{
-      if(!area.value.trim())return toast(area.placeholder)
-      if(predict&&/[=＝×÷*/^∑√≈≤≥<>$]/.test(area.value))return toast(area.placeholder)
-      await move(predict?'submit-intuition':'grade',predict?{intuition:area.value}:{answer:area.value})
-    },'primary'))]
+    return [...s.derivation.map(x=>text(x,'note')),composer(predict,value=>
+      move(predict?'submit-intuition':'grade',predict?{intuition:value}:{answer:value}))]
   }
   const extra=[]
   if(!s.label.includes('AI-adapted'))extra.push(btn(t('单条件变式','One change'),()=>move('variant')))
@@ -109,13 +132,24 @@ function controls(s){
 }
 function source(left,s){
   const content=box('pad stack')
-  left.replaceChildren(box('tabs',...[t('原题','Question'),t('核对原页','Source'),t('锚点表','Anchors')].map((title,i)=>btn(title,()=>{tab=i;source(left,s)},tab===i?'on':''))),content)
+  const tabs=[t('原题','Question'),t('核对原页','Source'),t('锚点表','Anchors')].map((title,i)=>{
+    const button=tool(['book','page','pin'][i],title,()=>{tab=i;source(left,s)},tab===i?'on':'')
+    button.setAttribute('aria-pressed',tab===i)
+    if(i===1&&!s.step)button.disabled=true
+    return button
+  })
+  left.replaceChildren(box('tabs',...tabs),content)
   if(tab===2){
-    content.append(...info.anchors.map(a=>btn(a.anchor+' · p.'+a.num,()=>openPage(a.id))))
+    content.classList.add('anchors')
+    content.append(...info.anchors.map(a=>tool('pin',a.anchor+' · p.'+a.num,()=>openPage(a.id))))
+    if(!info.anchors.length)content.append(text(t('暂无锚点','No anchors yet'),'empty'))
     return
   }
   if(!s.step){
-    content.append(text(t('当前课程','CURRENT COURSE'),'eyebrow'),el('h1','',course),text([modes[current.mode],current.weights].filter(Boolean).join(' · '),'muted'),text(t('核心锚点','Key anchors'),'eyebrow'),...info.anchors.slice(0,4).map(a=>text(a.anchor,'note')))
+    const art=el('img')
+    art.src='landscape.svg';art.alt=''
+    content.append(box('cover',art,box('stack',text(t('当前课程','CURRENT COURSE'),'eyebrow'),el('h1','',course),text(modes[current.mode],'muted'))),
+      text(t('核心锚点','Key anchors'),'eyebrow'),...info.anchors.slice(0,4).map(a=>tool('pin',a.anchor,()=>openPage(a.id),'anchor')))
     return
   }
   if(tab===1){showPage(content,s.page_id).catch(e=>toast(e.message));return}
@@ -149,24 +183,9 @@ function openPage(id,q){
   const node=stack();modal(t('原页','Source'),node);return showPage(node,id,q)
 }
 function palette(){
-  const field=input('',t('搜索课程、锚点或讲义…','Find a course, anchor or page…')),list=stack()
-  modal(t('快速查找','Quick find'),field,list)
-  let seq=0
-  field.oninput=async()=>{
-    const n=++seq,q=field.value.trim(),match=x=>x.toLowerCase().includes(q.toLowerCase())
-    list.replaceChildren(...courses.filter(c=>match(c.name)).map(c=>btn(c.name,()=>{dialog.close();return load(c.name)})),
-      ...(info?.anchors||[]).filter(a=>match(a.anchor)).slice(0,10).map(a=>btn(a.anchor,()=>openPage(a.id,q))))
-    if(q&&course){
-      try{
-        const r=await call('search',{query:q})
-        if(n===seq)list.append(...r.results.map(x=>btn(x.cite+' '+x.excerpt,()=>openPage(x.id,q))))
-      }catch(e){if(!list.childElementCount&&n===seq)list.append(text(e.message))}
-    }
-  }
-  field.onkeydown=e=>{if(e.key==='Enter')list.querySelector('button')?.click()}
-  field.oninput();field.focus()
+  commands({courses,anchors:info?.anchors||[],load,openPage,search:query=>call('search',{query})})
 }
-document.addEventListener('keydown',e=>{if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();palette()}})
+document.addEventListener('keydown',e=>{if(!dialog.open&&(e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();palette()}})
 async function ledger(){
   const {issues}=await call('issues')
   modal(t('导入台账','Import ledger'),text(JSON.stringify(info.issues)),el('pre','',issues.map(x=>x.reason+'  '+x.path).join('\n')||'✓'))

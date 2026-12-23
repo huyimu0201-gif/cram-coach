@@ -16,9 +16,18 @@ let timer
 export function toast(s){
   const n=$('aside')
   ;(dialog.open?dialog:document.body).append(n)
-  n.textContent=s;n.hidden=false
-  clearTimeout(timer);timer=setTimeout(()=>n.hidden=true,3500)
+  const hide=()=>{clearTimeout(timer);n.hidden=true}
+  const resume=()=>{clearTimeout(timer);timer=setTimeout(hide,3800)}
+  n.replaceChildren(text(s),btn('✕',hide,'dismiss'))
+  n.hidden=false
+  n.onpointerenter=n.onfocusin=()=>clearTimeout(timer)
+  n.onpointerleave=n.onfocusout=resume
+  resume()
 }
+dialog.addEventListener('close',()=>{
+  const notice=dialog.querySelector('aside')
+  if(notice){notice.hidden=true;document.body.append(notice)}
+})
 export function btn(title,action,cls=''){
   const b=el('button',cls,title)
   b.onclick=async()=>{
@@ -28,8 +37,10 @@ export function btn(title,action,cls=''){
   return b
 }
 export function modal(title,...items){
+  dialog.className=''
+  dialog.setAttribute('aria-label',title)
   const n=$('aside')
-  if(n)document.body.append(n)
+  if(n){n.hidden=true;document.body.append(n)}
   dialog.replaceChildren(stack(box('bar',el('h2','',title),btn('✕',()=>dialog.close(),'link')),...items))
   if(!dialog.open)dialog.showModal()
 }
@@ -56,16 +67,30 @@ export async function api(action,params={}){
   if(!response.ok)throw Error(out.error||t('请求失败','Request failed'))
   return out
 }
-export function number(v,suffix=''){
-  const n=el('b','num',v+suffix)
-  if(typeof v==='number'&&!matchMedia('(prefers-reduced-motion:reduce)').matches){
-    const start=performance.now()
-    function tick(now){
-      const x=Math.min(1,Math.max(0,(now-start)/340))
-      n.textContent=Math.round(v*(1-(1-x)**3))+suffix
-      if(x<1)requestAnimationFrame(tick)
+const previous=new Map()
+export function number(value,suffix='',key){
+  const node=el('b','num')
+  const before=previous.get(key)
+  if(key)previous.set(key,value)
+  const animate=typeof before==='number'&&typeof value==='number'&&before!==value&&!matchMedia('(prefers-reduced-motion:reduce)').matches
+  const old=String(before),now=String(value)
+  node.setAttribute('aria-label',now+suffix)
+  for(const [i,digit] of [...now].entries()){
+    const current=el('span','digit',digit)
+    const slot=el('span','slot',current)
+    const last=old[old.length-now.length+i]
+    if(animate&&digit!==last){
+      const delta=value>before?1:-1
+      const slide=(item,a,b)=>item.animate([{transform:'translateY('+a+'%)'},{transform:'translateY('+b+'%)'}],{duration:310,easing:'cubic-bezier(.22,.7,.2,1)',fill:'both'})
+      slide(current,delta*100,0)
+      if(last){
+        const prior=el('span','digit',last)
+        slot.append(prior)
+        slide(prior,0,-delta*100).onfinish=()=>prior.remove()
+      }
     }
-    requestAnimationFrame(tick)
+    node.append(slot)
   }
-  return n
+  if(suffix)node.append(el('span','unit',suffix))
+  return node
 }

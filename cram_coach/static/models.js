@@ -11,15 +11,30 @@ export async function settings(){
     values.timeout=Number(values.timeout)
     await api('save',{values})
   }
-  modal(t('模型与终端','Models & CLI'),text(t('仅在点击请求时发送当前练习。请核实服务地址。密钥仅从环境或本机配置读取。','Requests send the current exercise. Verify endpoints. Keys are read from the environment or local config.'),'muted'),
-    ...Object.keys(fields).map(k=>el('label','',names[k],fields[k])),
-    row(btn(t('保存','Save'),async()=>{await save();dialog.close();toast('✓')},'primary'),btn(t('检测本机 CLI','Detect CLI'),()=>job('doctor')),btn(t('保存并测试核心','Save & test core'),async()=>{await save();await job('test')}),btn(t('保存并测试轻量','Save & test light'),async()=>{await save();await job('test_light')})))
+  const label=k=>el('label','',k==='light'||k==='core'?t('服务','Provider'):names[k],fields[k])
+  const route=(key,desc)=>{
+    const test=btn(t('保存并测试','Save & test'),async()=>{await save();await job(key==='core'?'test':'test_light')},'link')
+    fields[key+'_model'].placeholder=t('默认模型','Default model')
+    return box('route',box('bar',el('h3','',names[key]),test),text(desc,'muted'),box('pair',label(key),label(key+'_model')))
+  }
+  fields.timeout.min=1
+  fields.timeout.max=900
+  const advanced=el('details','endpoints',el('summary','',t('服务地址与超时','Endpoints & timeout')),stack(label('base_url'),label('local_url'),label('timeout')))
+  const refresh=()=>{advanced.open=['light','core'].some(k=>['local','openai'].includes(fields[k].value))}
+  fields.light.onchange=fields.core.onchange=refresh
+  refresh()
+  const body=box('settings-body stack',text(t('仅在点击请求时发送当前练习。请核实服务地址。密钥仅从环境或本机配置读取。','Requests send the current exercise. Verify endpoints. Keys are read from the environment or local config.'),'muted'),
+    route('light',t('诊断题、采分点拆解','Diagnostics and rubrics')),
+    route('core',t('辅助讲解、答案复核、变式建议','Explanations, reviews and variants')),
+    advanced)
+  modal(t('模型与终端','Models & CLI'),body,box('bar',btn(t('检测本机 CLI','Detect CLI'),()=>job('doctor')),btn(t('保存','Save'),async()=>{await save();dialog.close();toast(t('模型设置已保存','Settings saved'))},'primary')))
+  dialog.className='providers'
 }
 export async function job(task,course){
   const {job:key}=await api('start',{task,course})
   const timer=text('0 s'),start=Date.now()
   const cancel=async()=>{await api('cancel',{job:key})}
-  const area=stack(row(box('orb'),timer,btn(t('取消','Cancel'),()=>dialog.close())))
+  const area=stack(box('bar',row(box('orb'),text(t('处理中','Working')),timer),btn(t('取消','Cancel'),()=>dialog.close())))
   modal(t('助手','Assistant'),area)
   try{
     while(dialog.open&&area.isConnected){
