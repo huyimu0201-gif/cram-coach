@@ -2,17 +2,19 @@ import sqlite3
 from pathlib import Path
 import tomllib
 
-DEFAULT = Path.home()/".cram-coach"
+DEFAULT = Path.home() / ".cram-coach"
+
 
 def config(data):
-    p=Path(data)/"config.toml"
+    p = Path(data) / "config.toml"
     return tomllib.loads(p.read_text("utf-8-sig")) if p.exists() else {}
 
+
 def connect(data=DEFAULT):
-    data=Path(data).expanduser().resolve()
-    data.mkdir(mode=0o700,parents=True,exist_ok=True)
-    db=sqlite3.connect(data/"study.sqlite",timeout=30)
-    db.row_factory=sqlite3.Row
+    data = Path(data).expanduser().resolve()
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    db = sqlite3.connect(data / "study.sqlite", timeout=30)
+    db.row_factory = sqlite3.Row
     db.executescript("""
     PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS courses(name TEXT PRIMARY KEY, template TEXT DEFAULT 'domain_anchor', exam TEXT, mode TEXT DEFAULT 'closed', weights TEXT DEFAULT '', current INTEGER, step INTEGER DEFAULT 1, intuition TEXT DEFAULT '');
