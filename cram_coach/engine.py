@@ -113,6 +113,10 @@ def choose(db, course, sprint, en):
             for r in rows
             if r["frequency"] >= maxfreq or r["missed"] or r["anchor_core"]
         ]
+    # Keep a high-priority question from permanently starving other review items.
+    if len(rows) > 1 and all(r["seen"] for r in rows):
+        latest = max(r["seen"] for r in rows)
+        rows = [r for r in rows if r["seen"] != latest]
     candidate = min(
         rows,
         key=lambda r: (
@@ -144,35 +148,47 @@ def variant(db, q, en, heat):
         answer = revised[1]
         if not matches(answer, str(OPS[m[2]](int(revised[0][1]), int(revised[0][3])))):
             raise ValueError("Unverified result")
-    elif q["options"] and re.fullmatch("[A-H]", q["answer"], re.I):
+    elif q["options"] and re.fullmatch("[A-H]{1,8}", q["answer"], re.I):
         rows = q["options"].splitlines()
         labels = [re.match(r"^([A-H])\s*[.、．)）:：]?\s*(.+)$", x) for x in rows]
         choices = {m[1]: m[2] for m in labels if m}
-        correct = choices.get(q["answer"].upper())
+        keys = set(q["answer"].upper())
         if (
-            not correct
+            not keys.issubset(choices)
+            or len(choices) != len(rows)
+            or len(keys) >= len(choices)
             or len(choices) < 2
             or len(set(choices.values())) != len(choices)
         ):
             raise ValueError("Cannot verify this choice set")
-        # Only the requested response changes from a letter to the corresponding text.
+        # Invert the selection condition, keeping the evidence and options intact.
         stem = (
             q["stem"]
             + "\n"
             + (
-                "Give the correct option in full, without its letter."
+                "Instead, select every option that does NOT answer the original question."
                 if en
-                else "请直接写出正确选项的全文，不写序号。"
+                else "变式条件：改选所有不符合原题要求的选项。"
             )
         )
-        answer = correct
+        answer = "".join(sorted(set(choices) - keys))
     else:
         parts = points(q["answer"])
         if len(parts) < 2:
             raise ValueError("No verified single-condition variant is available")
-        number = next(
-            (n for n, x in enumerate(parts) if focus and focus in x), len(parts) - 1
+        last = db.execute(
+            "select response from attempts where course=? and qid=? order by id desc limit 1",
+            (q["course"], q["id"]),
+        ).fetchone()
+        missed = next(
+            (
+                i
+                for i, item in enumerate(parts)
+                if last and norm(item) not in norm(last[0])
+            ),
+            len(parts) - 1,
         )
+        number = next((n for n, x in enumerate(parts) if focus and focus in x), missed)
         condition = (
             f"Give only point {number + 1} of the reference."
             if en
@@ -369,7 +385,10 @@ def study(db, course, action, **kw):
         if step != 3:
             raise ValueError("Reach step 3 first")
         intuition = required(kw.get("intuition"))
-        if re.search(r"[=＝×÷*/^∑√≈≤≥<>$]|\w\s*[+−-]\s*\d", intuition):
+        if re.search(
+            r"[=×÷*/^∑√≈≤≥<>$+]|[a-zA-Z0-9]\s*[−-]\s*\d|\\(?:frac|sum|sqrt)",
+            unicodedata.normalize("NFKC", intuition),
+        ) or not re.search(r"[^\W\d_]", intuition):
             raise ValueError("Predict in words, without formulas")
         step = 4
     elif action == "grade":

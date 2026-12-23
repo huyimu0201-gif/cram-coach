@@ -1,0 +1,2 @@
+:root{color-scheme:light;--paper:#f6f5ee;--card:#fffef9;--ink:#202f29;--mute:#626f66;--line:#dedfd6;--accent:#215e49;--tint:#e4efe5;--warm:#a15326;--peach:#fbeada;--solid:#205643;--shadow:0 4px 16px #39463207;--serif:Georgia,"Songti SC",SimSun,serif}
+:root.dark{color-scheme:dark;--paper:#171f1c;--card:#202925;--ink:#f4f1e6;--mute:#afbbb3;--line:#38463e;--accent:#a2d6b6;--tint:#294338;--warm:#f2bc8a;--peach:#47352b;--solid:#306950;--shadow:none}

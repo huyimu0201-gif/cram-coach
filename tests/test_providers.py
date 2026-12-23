@@ -143,7 +143,7 @@ def test_kill(tmp_path, cancel, monkeypatch):
     if cancel:
         threading.Timer(0.4, stop.set).start()
     start = time.monotonic()
-    result = p.run(tmp_path, "variant", {}, stop)
+    result = p.run(tmp_path, "variant", {"lecture": "x" * 200_000}, stop)
     assert time.monotonic() - start < 3.9
     assert result["provider"] == "offline"
     assert ("Cancelled" if cancel else "timeout") in result["warning"]
@@ -231,3 +231,31 @@ def test_routing(route, tmp_path, monkeypatch):
 def test_doctor(monkeypatch):
     monkeypatch.setattr(p.cli.shutil, "which", lambda _: None)
     assert not any(v["available"] for v in p.doctor().values())
+
+
+def test_http_cancel(tmp_path, monkeypatch):
+    cancel = threading.Event()
+    closed = threading.Event()
+
+    class Slow:
+        def __init__(self, *a, **kw):
+            self.sock = self
+
+        def request(self, *args):
+            cancel.set()
+
+        def getresponse(self):
+            closed.wait(2)
+            raise OSError()
+
+        def shutdown(self, how):
+            closed.set()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(p.http.client, "HTTPConnection", Slow)
+    p.save(tmp_path, dict(core="local"))
+    result = p.run(tmp_path, "test", {}, cancel)
+    assert closed.is_set()
+    assert result["provider"] == "offline" and result["warning"] == "Cancelled"

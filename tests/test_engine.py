@@ -136,3 +136,30 @@ def test_inconsistent_reference_cannot_spawn_calculation(session):
     run("grade", answer="19")
     with pytest.raises(ValueError):
         run("variant")
+
+
+def test_choice_variant_changes_selection_only(session):
+    db, run = session
+    db.execute(
+        "update questions set stem='Color',options='A. Blue\nB. Green\nC. Yellow',answer='AC'"
+    )
+    unlock(run)
+    original = run("grade", answer="C")
+    revised = run("variant")
+    assert revised["options"] == original["options"] and not revised["answer"]
+    assert (
+        db.execute("select answer from questions where parent=1").fetchone()[0] == "B"
+    )
+
+
+def test_review_first_omission(session):
+    db, run = session
+    db.execute("update questions set stem='顺序', answer='取样；编号；封存'")
+    unlock(run)
+    run("grade", answer="取样；封存")
+    revised = run("variant")
+    assert "第 2 个" in revised["stem"]
+    assert (
+        db.execute("select answer from questions where parent=1").fetchone()[0]
+        == "编号"
+    )

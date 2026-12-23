@@ -1,6 +1,7 @@
 """Process-level safeguards for trusted executables. No shell, minimal environment."""
 
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor, wait
 import os
 from pathlib import Path
 import re
@@ -108,26 +109,29 @@ def kill(proc):
 
 def invoke(args, stdin, cwd, env, timeout, cancel):
     deadline = time.monotonic() + timeout
-    with subprocess.Popen(
-        args,
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        cwd=cwd,
-        env=env,
-        shell=False,
-        start_new_session=os.name != "nt",
-        creationflags=FLAGS,
-    ) as proc:
-        while True:
+    with (
+        subprocess.Popen(
+            args,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+            shell=False,
+            start_new_session=os.name != "nt",
+            creationflags=FLAGS,
+        ) as proc,
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        # Windows writes stdin synchronously even when communicate has a timeout.
+        # Monitor the writer independently so a tool that never reads can be killed.
+        transfer = pool.submit(proc.communicate, stdin)
+        while not transfer.done():
             if cancel.is_set() or time.monotonic() >= deadline:
                 kill(proc)
                 raise Failed("Cancelled" if cancel.is_set() else "CLI timeout")
-            try:
-                out, err = proc.communicate(stdin, timeout=0.1)
-                break
-            except subprocess.TimeoutExpired:
-                stdin = None
+            wait([transfer], timeout=0.1)
+        out, err = transfer.result()
         if proc.returncode:
             # Classify stderr without forwarding any of it (may contain keys, prompts, paths).
             if re.search(rb"login|unauth|authenticat|401|sign in", err, re.I):
@@ -176,11 +180,8 @@ class CliSubprocessProvider:
                 args = list(cfg.get("args", []))
                 if self.name in PRESETS:
                     if self.model:
-                        args[
-                            0 if self.name == "agy" else 1 : 0
-                            if self.name == "agy"
-                            else 1
-                        ] = ["--model", self.model]
+                        at = 0 if self.name == "agy" else 1
+                        args[at:at] = ["--model", self.model]
                     if self.name == "codex":
                         args.append("-")
                 stdin = prompt.encode("utf8")

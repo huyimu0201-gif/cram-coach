@@ -6,8 +6,10 @@ import os
 from pathlib import Path
 import re
 import secrets
+import socket
 import tempfile
 import threading
+import time
 import tomllib
 import unicodedata
 from urllib.parse import urlsplit
@@ -163,6 +165,24 @@ class OpenAIProvider:
         payload = json.dumps(
             {"model": self.model, "messages": [{"role": "user", "content": prompt}]}
         )
+        deadline = time.monotonic() + self.timeout
+        finished = threading.Event()
+
+        def interrupt():
+            active = None
+            while not finished.is_set():
+                active = getattr(conn, "sock", None) or active
+                if cancel.is_set() or time.monotonic() >= deadline:
+                    if active:
+                        try:
+                            active.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
+                    return
+                finished.wait(0.1)
+
+        watcher = threading.Thread(target=interrupt, daemon=True)
+        watcher.start()
         try:
             if cancel.is_set():
                 raise Failed("Cancelled")
@@ -176,7 +196,12 @@ class OpenAIProvider:
                 "content"
             ]
         finally:
+            finished.set()
             conn.close()
+            if cancel.is_set():
+                raise Failed("Cancelled")
+            if time.monotonic() >= deadline:
+                raise TimeoutError
 
 
 class LocalProvider(OpenAIProvider):
