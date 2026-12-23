@@ -59,6 +59,10 @@ def regular(root, path):
 
 def preview(db, data, course, pid):
     p = page(db, course, pid)
+    if db.execute(
+        "SELECT 1 FROM text_only WHERE file_id=?", (p["file_id"],)
+    ).fetchone():
+        return None
     f = db.execute(
         "SELECT root,path FROM files WHERE course=? AND id=?", (course, p["file_id"])
     ).fetchone()

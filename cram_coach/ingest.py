@@ -185,7 +185,7 @@ def questions(body, rules, bank):
     ]
     rows = list(table_questions(lines))
     if rows:
-        return rows
+        lines = [x for x in lines if x.count("|") < 2]
     item = None
     field = 0
 
@@ -212,7 +212,14 @@ def questions(body, rules, bank):
             value = line if field == 1 else match[1]
             item[field].append(value)
     finish()
-    return rows
+    result = []
+    for stem, options, answer, analysis in rows:
+        match = re.fullmatch(r"([A-H]{1,8})[、.．:：)）\s]+(.+)", answer, re.S)
+        if match and (options or len(match[1]) == 1):
+            analysis = "\n".join(filter(None, (analysis, answer)))
+            answer = match[1]
+        result.append((stem, options, answer, analysis))
+    return result
 
 
 def anchor_for(body, template, title, cfg):
@@ -294,7 +301,8 @@ def ingest(db, root, course, config=None, *, safe=False):
                     raise Notice("oversize")
                 if ext in BLOCKED or ext not in TEXT | DOCUMENT:
                     raise Notice("blocked")
-                bank = "题库" in root.name + "/" + rel or "question" in rel.lower()
+                relative = root.name + "/" + rel
+                bank = "题库" in relative or "question" in relative.lower()
                 if safe and (
                     ext not in {".md", ".txt"}
                     or not (bank or "_知识库md" in (root.name + "/" + rel))
@@ -344,6 +352,8 @@ def ingest(db, root, course, config=None, *, safe=False):
                 (course, str(root), rel, digest),
             ).lastrowid
             stats["files"] += 1
+            if safe:
+                db.execute("INSERT INTO text_only VALUES (?)", (fid,))
             title = (
                 meta["title"]
                 or Path(meta["source"].replace("\\", "/")).stem

@@ -245,7 +245,15 @@ def grade(q, response, en):
             ):
                 ok = sorted(norm(response)) == sorted(norm(item))
         else:
-            ok = norm(item) in norm(response)
+            ok = any(
+                norm(item) in norm(part)
+                and not re.search(
+                    r"(?:不要|无需|不能|不应|不必|禁止|不得|没有|不|never|not)"
+                    + re.escape(norm(item)),
+                    norm(part),
+                )
+                for part in re.split(r"[,，;；。\n]", response)
+            ) or norm(item) == norm(response)
         hits += int(ok)
         correction = "Use " if en else "修正为 "
         lines.append(("✓ " if ok else "✗ " + correction) + item + " " + proof)
@@ -310,7 +318,7 @@ def lesson(q, intuition, en, seen):
     if calc := arithmetic(q["stem"]):
         m = calc[0]
         steps += [f"🟡 a ← {m[1]} · b ← {m[3]}", f"🟡 {m[1]} {m[2]} {m[3]} = □"]
-    elif q["analysis"]:
+    elif q["analysis"] and not seen:
         steps += [f"{x} {cite}" for x in points(q["analysis"])]
     elif q["options"]:
         steps += [
@@ -499,6 +507,21 @@ def study(db, course, action, **kw):
             )
         )[:5]
         out["keywords"] = keys
+        calc = arithmetic(q["stem"])
+        if calc:
+            m = calc[0]
+            out["keywords"] = [
+                ("First value" if en else "已知量一") + " → " + m[1],
+                ("Second value" if en else "已知量二") + " → " + m[3],
+                ("Operation" if en else "运算") + " → " + m[2],
+            ]
+        else:
+            roles = (
+                ["Condition", "Target", "Context"] if en else ["条件", "目标", "背景"]
+            )
+            out["keywords"] = [
+                roles[min(i, 2)] + " → " + key for i, key in enumerate(keys)
+            ]
     if step >= 4 and intuition:
         seen = db.execute(
             "select 1 from taught where course=? and anchor=?", (course, q["anchor"])

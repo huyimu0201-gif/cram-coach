@@ -7,6 +7,7 @@ name = "cram-coach"
 version = "1.0.0"
 requires-python = ">=3.11"
 description = "Local-first exam practice with page citations"
+readme = "README.md"
 license = {text="MIT"}
 
 [project.optional-dependencies]

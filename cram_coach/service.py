@@ -117,7 +117,7 @@ def model(data, task, course="", cancel=None, **kwargs):
     else:
         if task not in ("bridge", "explain", "grade", "variant", "rubric", "diagnose"):
             raise ValueError("Invalid task")
-        state = handle(data, "status", course)
+        state = handle(data, "status", course, lang=kwargs.get("lang"))
         if state["step"] < 4:
             raise ValueError("Submit intuition first")
         material = {
