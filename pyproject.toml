@@ -22,4 +22,4 @@ cram-coach = "cram_coach.cli:main"
 include = ["cram_coach*"]
 
 [tool.setuptools.package-data]
-cram_coach = ["static/*", "static/vendor/katex/*", "static/vendor/katex/fonts/*.woff2", "demo/*/*"]
+cram_coach = ["static/*", "static/assets/*", "static/vendor/katex/*", "static/vendor/katex/fonts/*.woff2", "demo/*/*"]

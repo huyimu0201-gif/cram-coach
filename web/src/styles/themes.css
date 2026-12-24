@@ -1,0 +1,550 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+@import "../components/ui/sonner/styles.css";
+
+/* ============================================================
+   Cram Coach v3.0 · Clean-Room Prism 4-Theme Design System
+   WCAG AA contrast calibrated for Crystal / Alabaster / Obsidian / Warm
+   ============================================================ */
+
+:root,
+[data-theme="crystal"] {
+  color-scheme: light;
+  --paper: #f4f7fb;
+  --side: #e9eff7;
+  --card: #ffffff;
+  --elevated: #ffffff;
+  --ink: #162038;
+  --mute: #526079;
+  --line: #d6e0ee;
+  --line-strong: #bccadd;
+  --accent: #2c6ac6;
+  --solid: #285eb3;
+  --solid-ink: #ffffff;
+  --tint: #e4eefc;
+  --good: #117561;
+  --good-tint: #dff4ee;
+  --warn: #9e5614;
+  --warn-tint: #fff1dc;
+  --danger: #bf313c;
+  --danger-tint: #fde9eb;
+  --glass: rgba(255, 255, 255, 0.78);
+  --glass-strong: rgba(255, 255, 255, 0.90);
+  --glass-border: rgba(22, 32, 56, 0.10);
+  --glass-rim: rgba(255, 255, 255, 0.85);
+  --shadow-island: 0 2px 6px rgba(17, 32, 65, 0.06), 0 18px 48px rgba(20, 32, 68, 0.11);
+  --shadow-card: 0 1px 2px rgba(20, 32, 68, 0.04), 0 8px 24px rgba(20, 32, 68, 0.05);
+  --fluted-stripe: rgba(44, 106, 198, 0.035);
+  --muted-foreground: #526079;
+  --foreground: #162038;
+  --color-foreground: #162038;
+  --color-popover: #ffffff;
+  --border: #d6e0ee;
+  --background: #f4f7fb;
+}
+
+[data-theme="alabaster"] {
+  color-scheme: light;
+  --paper: #f6f4ee;
+  --side: #ece7dd;
+  --card: #fffefa;
+  --elevated: #fffefa;
+  --ink: #29221c;
+  --mute: #675c50;
+  --line: #ded7ca;
+  --line-strong: #c8bfb0;
+  --accent: #1e645c;
+  --solid: #1a5750;
+  --solid-ink: #ffffff;
+  --tint: #dfefea;
+  --good: #1b6958;
+  --good-tint: #e0f1eb;
+  --warn: #9b4b1e;
+  --warn-tint: #ffecda;
+  --danger: #b43238;
+  --danger-tint: #fce9e9;
+  --glass: rgba(255, 254, 250, 0.82);
+  --glass-strong: rgba(255, 254, 250, 0.93);
+  --glass-border: rgba(41, 34, 28, 0.10);
+  --glass-rim: rgba(255, 255, 255, 0.88);
+  --shadow-island: 0 2px 6px rgba(41, 34, 28, 0.06), 0 18px 46px rgba(41, 34, 28, 0.10);
+  --shadow-card: 0 1px 2px rgba(41, 34, 28, 0.04), 0 8px 22px rgba(41, 34, 28, 0.05);
+  --fluted-stripe: rgba(30, 100, 92, 0.032);
+  --muted-foreground: #675c50;
+  --foreground: #29221c;
+  --color-foreground: #29221c;
+  --color-popover: #fffefa;
+  --border: #ded7ca;
+  --background: #f6f4ee;
+}
+
+[data-theme="obsidian"] {
+  color-scheme: dark;
+  --paper: #0e0e12;
+  --side: #09090d;
+  --card: #16171e;
+  --elevated: #1c1e27;
+  --ink: #f2f3fa;
+  --mute: #9da2ba;
+  --line: #282a37;
+  --line-strong: #3a3d4f;
+  --accent: #7cc0f2;
+  --solid: #3b7be0;
+  --solid-ink: #ffffff;
+  --tint: #1d2940;
+  --good: #52d1a6;
+  --good-tint: #14322a;
+  --warn: #f2b571;
+  --warn-tint: #362717;
+  --danger: #f77982;
+  --danger-tint: #3b1e23;
+  --glass: rgba(22, 23, 30, 0.78);
+  --glass-strong: rgba(24, 26, 34, 0.92);
+  --glass-border: rgba(242, 243, 250, 0.11);
+  --glass-rim: rgba(255, 255, 255, 0.16);
+  --shadow-island: 0 4px 14px rgba(0, 0, 0, 0.38), 0 22px 54px rgba(0, 0, 0, 0.52);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.25), 0 10px 28px rgba(0, 0, 0, 0.30);
+  --fluted-stripe: rgba(124, 192, 242, 0.035);
+  --muted-foreground: #9da2ba;
+  --foreground: #f2f3fa;
+  --color-foreground: #f2f3fa;
+  --color-popover: #1c1e27;
+  --border: #282a37;
+  --background: #0e0e12;
+}
+
+[data-theme="warm"] {
+  color-scheme: dark;
+  --paper: #141311;
+  --side: #0f0e0c;
+  --card: #1d1b18;
+  --elevated: #24211d;
+  --ink: #f5f1e8;
+  --mute: #b0a99b;
+  --line: #33302b;
+  --line-strong: #47433c;
+  --accent: #eab67a;
+  --solid: #a8642c;
+  --solid-ink: #ffffff;
+  --tint: #33271c;
+  --good: #7bd4b8;
+  --good-tint: #19312a;
+  --warn: #f4ba85;
+  --warn-tint: #3a291b;
+  --danger: #f27d76;
+  --danger-tint: #3b201e;
+  --glass: rgba(29, 27, 24, 0.80);
+  --glass-strong: rgba(34, 31, 27, 0.93);
+  --glass-border: rgba(245, 241, 232, 0.11);
+  --glass-rim: rgba(255, 244, 224, 0.15);
+  --shadow-island: 0 4px 14px rgba(0, 0, 0, 0.42), 0 22px 54px rgba(0, 0, 0, 0.56);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.26), 0 10px 28px rgba(0, 0, 0, 0.32);
+  --fluted-stripe: rgba(234, 182, 122, 0.032);
+  --muted-foreground: #b0a99b;
+  --foreground: #f5f1e8;
+  --color-foreground: #f5f1e8;
+  --color-popover: #24211d;
+  --border: #33302b;
+  --background: #141311;
+}
+
+:root {
+  --font-sans: "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --font-serif: Georgia, "Songti SC", "Noto Serif CJK SC", "Microsoft YaHei", serif;
+  --font-mono: "JetBrains Mono", "Cascadia Code", Consolas, ui-monospace, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background-color: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  accent-color: var(--accent);
+}
+
+body {
+  background-image:
+    radial-gradient(ellipse 72% 42% at 50% -10%, color-mix(in srgb, var(--accent) 9%, transparent), transparent 68%);
+  background-attachment: fixed;
+}
+
+/* Subtle fluted-glass ambient backdrop overlay */
+.fluted-backdrop {
+  background-image: repeating-linear-gradient(
+    90deg,
+    transparent 0px,
+    transparent 18px,
+    var(--fluted-stripe) 18px,
+    var(--fluted-stripe) 20px
+  );
+}
+
+/* Liquid glass surfaces */
+.glass-island {
+  background: linear-gradient(150deg, rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.01)), var(--glass);
+  backdrop-filter: blur(22px) saturate(165%);
+  -webkit-backdrop-filter: blur(22px) saturate(165%);
+  border: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-rim), var(--shadow-island);
+}
+
+.glass-panel {
+  background: var(--glass-strong);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  border: 1px solid var(--glass-border);
+  box-shadow: inset 0 1px 0 var(--glass-rim), var(--shadow-card);
+}
+
+.surface-card {
+  background: var(--card);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow-card);
+}
+
+/* Focus rings */
+:is(button, a, input, select, textarea):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Shimmer animation (from prompt-kit TextShimmer) */
+@keyframes shimmer {
+  0% {
+    background-position: 200% center;
+  }
+  100% {
+    background-position: -200% center;
+  }
+}
+
+.animate-shimmer {
+  background-size: 200% auto;
+  animation: shimmer 3.2s infinite linear;
+}
+
+/* Scrollbar refinement */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--mute) 28%, transparent);
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in srgb, var(--mute) 48%, transparent);
+}
+
+/* ============================================================
+   SmoothUI AIOrbFace (MIT, ported from ui-aesthetics-lab/smoothui)
+   Moved to static CSS bundle for strict zero-unsafe-inline CSP
+   ============================================================ */
+.sui-agent-orb-face,
+.sui-agent-orb-face-acting {
+  position: relative;
+  display: inline-grid;
+  width: fit-content;
+}
+.sui-agent-orb-face {
+  line-height: 0;
+  isolation: isolate;
+}
+.sui-agent-orb {
+  --sui-agent-orb-speed: 14s;
+  --sui-agent-orb-halo: color-mix(in srgb, var(--accent) 34%, transparent);
+  position: relative;
+  display: block;
+  width: var(--sui-agent-orb-size, 28px);
+  height: var(--sui-agent-orb-size, 28px);
+  border-radius: 9999px;
+  box-shadow: 0 0 calc(var(--sui-agent-orb-size, 28px) * 0.32) var(--sui-agent-orb-halo);
+  transition: box-shadow 400ms ease-out;
+}
+.sui-agent-orb-body {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: var(--accent);
+  border-radius: 9999px;
+  box-shadow:
+    inset 0 0 0 1px rgba(255, 255, 255, 0.25),
+    inset 0 calc(var(--sui-agent-orb-size, 28px) * -0.08) calc(var(--sui-agent-orb-size, 28px) * 0.14) rgba(10, 15, 35, 0.35);
+  isolation: isolate;
+  clip-path: circle(50% at 50% 50%);
+  transform: translateZ(0);
+}
+.sui-agent-orb[data-motion="speaking"] {
+  --sui-agent-orb-speed: 5.5s;
+}
+.sui-agent-orb[data-motion="thinking"] {
+  --sui-agent-orb-speed: 2.4s;
+}
+.sui-agent-orb-layer {
+  position: absolute;
+  inset: -30%;
+  border-radius: 9999px;
+  filter: blur(calc(var(--sui-agent-orb-size, 28px) * 0.09));
+}
+.sui-agent-orb-layer-1 {
+  background: conic-gradient(
+    from 20deg,
+    var(--accent),
+    transparent 28%,
+    color-mix(in srgb, var(--good) 70%, var(--accent)) 48%,
+    transparent 72%,
+    var(--accent)
+  );
+}
+.sui-agent-orb-layer-2 {
+  background: conic-gradient(
+    from 200deg,
+    color-mix(in srgb, var(--warn) 60%, var(--accent)),
+    transparent 32%,
+    var(--solid) 58%,
+    transparent 82%
+  );
+  mix-blend-mode: soft-light;
+}
+.sui-agent-orb-layer-3 {
+  inset: 10%;
+  background: radial-gradient(circle at 45% 60%, rgba(255, 255, 255, 0.55), transparent 62%);
+}
+.sui-agent-orb-sheen {
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 32% 24%, rgba(255, 255, 255, 0.55), transparent 44%);
+  border-radius: 9999px;
+}
+.sui-agent-orb-face-eyes {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: #ffffff;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 2px rgba(15, 20, 40, 0.55));
+}
+.sui-agent-orb-face-gaze {
+  transform: translate(var(--gaze-x, 0%), var(--gaze-y, 0%));
+  transform-origin: 50% 48%;
+  transform-box: view-box;
+}
+.sui-agent-orb-face-gaze g {
+  transition: transform 220ms ease-out;
+}
+.sui-agent-orb-face-gaze rect {
+  transition: y 220ms ease-out, height 220ms ease-out, x 220ms ease-out;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .sui-agent-orb-layer-1 {
+    animation: sui-agent-orb-spin var(--sui-agent-orb-speed) linear infinite;
+  }
+  .sui-agent-orb-layer-2 {
+    animation: sui-agent-orb-spin calc(var(--sui-agent-orb-speed) * 1.4) linear infinite reverse;
+  }
+  .sui-agent-orb[data-motion="thinking"] {
+    animation: sui-agent-orb-breathe 1.3s ease-in-out infinite;
+  }
+  .sui-agent-orb-face-acting[data-pose="idle"] .sui-agent-orb-face-gaze {
+    animation: sui-agent-orb-blink 6.8s ease-in-out infinite;
+  }
+}
+
+@keyframes sui-agent-orb-spin {
+  to {
+    rotate: 360deg;
+  }
+}
+@keyframes sui-agent-orb-breathe {
+  50% {
+    scale: 1.05;
+  }
+}
+@keyframes sui-agent-orb-blink {
+  0%, 43%, 47%, 100% {
+    scale: 1 1;
+  }
+  45% {
+    scale: 1 0.12;
+  }
+}
+
+/* ============================================================
+   Markdown & KaTeX Typography
+   ============================================================ */
+.cc-md {
+  font-size: 0.9375rem;
+  line-height: 1.72;
+  color: var(--ink);
+  word-break: break-word;
+}
+.cc-md p {
+  margin: 0 0 0.72em;
+}
+.cc-md p:last-child {
+  margin-bottom: 0;
+}
+.cc-md h1,
+.cc-md h2,
+.cc-md h3,
+.cc-md h4 {
+  font-weight: 650;
+  letter-spacing: -0.02em;
+  margin: 1.05em 0 0.45em;
+  line-height: 1.35;
+}
+.cc-md h1 { font-size: 1.25rem; }
+.cc-md h2 { font-size: 1.1rem; }
+.cc-md h3 { font-size: 1rem; }
+.cc-md ul,
+.cc-md ol {
+  margin: 0.35em 0 0.8em;
+  padding-left: 1.35em;
+}
+.cc-md ul { list-style-type: disc; }
+.cc-md ol { list-style-type: decimal; }
+.cc-md li {
+  margin: 0.22em 0;
+}
+.cc-md blockquote {
+  margin: 0.6em 0;
+  padding: 0.45em 0.9em;
+  border-left: 3px solid var(--accent);
+  background: color-mix(in srgb, var(--tint) 45%, transparent);
+  border-radius: 0 10px 10px 0;
+}
+.cc-md code {
+  font-family: var(--font-mono);
+  font-size: 0.86em;
+  padding: 0.12em 0.4em;
+  border-radius: 6px;
+  background: var(--side);
+  border: 1px solid var(--line);
+}
+.cc-md pre {
+  margin: 0.6em 0;
+  padding: 0.85em 1em;
+  overflow-x: auto;
+  border-radius: 12px;
+  background: var(--side);
+  border: 1px solid var(--line);
+}
+.cc-md pre code {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.cc-md table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 0.7em 0;
+  font-size: 0.88rem;
+}
+.cc-md th,
+.cc-md td {
+  border: 1px solid var(--line);
+  padding: 0.45em 0.65em;
+  text-align: left;
+}
+.cc-md th {
+  background: var(--side);
+  font-weight: 600;
+}
+.cc-md .katex-display {
+  margin: 0.7em 0;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 0.25em 0;
+}
+
+/* Cheatsheet editorial 2-column magazine layout */
+.cheatsheet-sheet {
+  font-family: var(--font-serif);
+  column-count: 1;
+  column-gap: 28px;
+  column-rule: 1px solid var(--line);
+}
+@media (min-width: 720px) {
+  .cheatsheet-sheet {
+    column-count: 2;
+  }
+}
+.cheatsheet-sheet h1 {
+  column-span: all;
+  font-family: var(--font-sans);
+  font-size: 1.35rem;
+  font-weight: 700;
+  padding-bottom: 10px;
+  margin-bottom: 14px;
+  border-bottom: 2px solid var(--ink);
+}
+.cheatsheet-sheet h2,
+.cheatsheet-sheet h3 {
+  break-after: avoid;
+  font-family: var(--font-sans);
+  color: var(--accent);
+}
+.cheatsheet-sheet p,
+.cheatsheet-sheet li,
+.cheatsheet-sheet blockquote {
+  break-inside: avoid;
+}
+
+/* React Flow theme integration */
+.react-flow__background {
+  background-color: transparent;
+}
+.react-flow__controls {
+  box-shadow: var(--shadow-card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+}
+.react-flow__controls-button {
+  background: var(--card);
+  color: var(--ink);
+  border-bottom: 1px solid var(--line);
+}
+.react-flow__controls-button:hover {
+  background: var(--side);
+}
+.react-flow__attribution {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-shimmer,
+  .sui-agent-orb-layer-1,
+  .sui-agent-orb-layer-2,
+  .sui-agent-orb,
+  .sui-agent-orb-face-gaze {
+    animation: none !important;
+  }
+}
+
+@media print {
+  header,
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+  .cheatsheet-sheet {
+    column-count: 2 !important;
+  }
+}

@@ -13,3 +13,5 @@ build/
 *.zip
 *.log
 *.pyc
+web/node_modules/
+PROMPT_V3_*.md

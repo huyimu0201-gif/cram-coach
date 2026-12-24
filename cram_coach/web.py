@@ -18,6 +18,7 @@ TYPES = {
     ".html": "text/html",
     ".svg": "image/svg+xml",
     ".woff2": "font/woff2",
+    ".webp": "image/webp",
 }
 
 
@@ -123,7 +124,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         )
         try:
             self.end_headers()
@@ -184,7 +185,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         name = "index.html" if path == "/" else path[1:]
         if not re.fullmatch(
-            r"[\w-]+\.(?:js|html|css|svg)|vendor/katex/(?:katex\.min\.(?:css|js)|fonts/[\w-]+\.woff2)",
+            r"[\w-]+\.(?:js|html|css|svg)|assets/(?!.*\.\.)[\w.-]+\.(?:js|css|webp|svg|woff2)|vendor/katex/(?:katex\.min\.(?:css|js)|fonts/[\w-]+\.woff2)",
             name,
             re.ASCII,
         ):
@@ -192,7 +193,7 @@ class Handler(BaseHTTPRequestHandler):
         f = STATIC / name
         if not f.is_file() or f.is_symlink() or f.resolve() != STATIC.resolve() / name:
             return self.send({}, 404)
-        charset = "" if f.suffix == ".woff2" else "; charset=utf-8"
+        charset = "" if f.suffix in (".woff2", ".webp") else "; charset=utf-8"
         self.send(f.read_bytes(), mime=TYPES[f.suffix] + charset)
 
     def do_POST(self):
