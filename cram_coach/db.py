@@ -15,8 +15,46 @@ def connect(data=DEFAULT):
     data.mkdir(mode=0o700, parents=True, exist_ok=True)
     db = sqlite3.connect(data / "study.sqlite", timeout=30)
     db.row_factory = sqlite3.Row
-    db.executescript("""
-    PRAGMA journal_mode=WAL;
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        if db.execute("PRAGMA user_version").fetchone()[0] < 3:
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                migrate(db)
+        return db
+    except Exception:
+        db.close()
+        raise
+
+
+def apply_schema(db, schema):
+    # executescript commits any open transaction. Keep migration DDL atomic.
+    for statement in schema.split(";"):
+        if statement.strip():
+            db.execute(statement)
+
+
+def migrate(db):
+    # Recheck after acquiring the writer lock in case of concurrent openers.
+    version = db.execute("PRAGMA user_version").fetchone()[0]
+    if version >= 3:
+        return
+    if version < 2:
+        migrate_v2(db)
+    from . import mock_exam, srs, tutor
+
+    db.execute(
+        "ALTER TABLE concepts ADD COLUMN mastery_level INTEGER CHECK(mastery_level BETWEEN 0 AND 5)"
+    )
+    for module in (tutor, srs, mock_exam):
+        apply_schema(db, module.SCHEMA)
+    db.execute("PRAGMA user_version=3")
+
+
+def migrate_v2(db):
+    apply_schema(
+        db,
+        """
     CREATE TABLE IF NOT EXISTS courses(name TEXT PRIMARY KEY, template TEXT DEFAULT 'domain_anchor', exam TEXT, mode TEXT DEFAULT 'closed', weights TEXT DEFAULT '', current INTEGER, step INTEGER DEFAULT 1, intuition TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS files(id INTEGER PRIMARY KEY,course TEXT,root TEXT,path TEXT,hash TEXT,UNIQUE(course,hash));
     CREATE TABLE IF NOT EXISTS text_only(file_id INTEGER PRIMARY KEY);
@@ -28,18 +66,8 @@ def connect(data=DEFAULT):
     CREATE TABLE IF NOT EXISTS taught(course TEXT,anchor TEXT,PRIMARY KEY(course,anchor));
     CREATE INDEX IF NOT EXISTS docs ON pages(course);
     CREATE INDEX IF NOT EXISTS quiz ON questions(course);
-    """)
-    if db.execute("PRAGMA user_version").fetchone()[0] < 2:
-        with db:
-            db.execute("BEGIN IMMEDIATE")
-            migrate(db)
-    return db
-
-
-def migrate(db):
-    # A second opener may have completed migration while we waited for the lock.
-    if db.execute("PRAGMA user_version").fetchone()[0] >= 2:
-        return
+    """,
+    )
     additions = {
         "courses": [
             "daily_hours REAL DEFAULT 2",

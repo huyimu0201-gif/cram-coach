@@ -282,6 +282,8 @@ def grade(q, response, en):
 
 
 def sheet(db, course, mode, fmt, heat, en):
+    from .mock_exam import cheatsheet_lines
+
     if mode not in ("open", "closed") or fmt not in ("html", "md"):
         raise ValueError("Unknown sheet format")
     heading = (
@@ -292,6 +294,7 @@ def sheet(db, course, mode, fmt, heat, en):
     lines = []
     if mode == "closed":
         lines.extend(f"{k} × {n}" for k, n in heat.most_common())
+    lines.extend(cheatsheet_lines(db, course, en))
     for row in db.execute(
         f"""select p.filename,p.num,p.anchor,count(*) n
         from {JOIN} join attempts a on a.course=q.course and a.qid=q.id
@@ -417,6 +420,48 @@ def sync_mastery(db, q, concept, remaining):
         "update concepts set mastery=? where id=? and course=? and active=1",
         (level, concept, q["course"]),
     )
+    return concept
+
+
+def record_attempt(db, q, concept, options):
+    from . import srs
+
+    course = q["course"]
+    attempt = db.execute(
+        "SELECT * FROM attempts WHERE course=? AND qid=? ORDER BY id DESC LIMIT 1",
+        (course, q["id"]),
+    ).fetchone()
+    score = attempt["score"]
+    if score is None and "mastery_level" not in options:
+        return
+    previous = db.execute(
+        "SELECT mistake_tag,note FROM review_logs WHERE attempt_id=?", (attempt["id"],)
+    ).fetchone()
+    default = 1 if score != 100 else 2 if attempt["uncertain"] else 4
+    level = options.get("mastery_level", default)
+    if score is not None and type(level) is int and (level >= 2) != (score == 100):
+        raise ValueError("Mastery level contradicts grade")
+    tag = options.get("mistake_tag")
+    if tag is None and score != 100 and level == 1:
+        if previous:
+            tag = previous["mistake_tag"]
+        elif attempt["mistake_tag"] == "calculation":
+            tag = "calc_error"
+    srs.record(
+        db,
+        course,
+        concept,
+        q["id"],
+        level,
+        attempt_id=attempt["id"],
+        mistake_tag=tag,
+        note=options.get("note", previous["note"] if previous else ""),
+        **{
+            k: options[k]
+            for k in ("duration_ms", "day_start", "timezone")
+            if k in options
+        },
+    )
 
 
 def study(db, course, action, **kw):
@@ -485,7 +530,10 @@ def study(db, course, action, **kw):
             raise ValueError("Predict in words, without formulas")
         step = 4
     elif action in ("grade", "confidence"):
-        uncertain = kw.get("uncertain", False if action == "grade" else None)
+        uncertain = kw.get(
+            "uncertain",
+            kw.get("mastery_level") in (2, 3) if action == "grade" else None,
+        )
         if type(uncertain) is not bool:
             raise ValueError("Confidence must be a boolean")
         if action == "grade":
@@ -517,7 +565,8 @@ def study(db, course, action, **kw):
             where id=(select max(id) from attempts where course=? and qid=?)""",
             (uncertain, uncertain, course, current),
         )
-        sync_mastery(db, q, concept, queue)
+        owner = sync_mastery(db, q, concept, queue)
+        record_attempt(db, q, owner, kw)
         heat = mistakes()
     elif action == "variant":
         if step < 5 or q["parent"]:
@@ -534,6 +583,14 @@ def study(db, course, action, **kw):
         ).rowcount
         if not n:
             raise ValueError("No mistake to tag")
+        from .srs import MISTAKE_TAGS
+
+        if tag in MISTAKE_TAGS:
+            db.execute(
+                """UPDATE review_logs SET mistake_tag=? WHERE attempt_id=(
+                SELECT max(id) FROM attempts WHERE course=? AND qid=?)""",
+                (tag, course, current),
+            )
         heat = mistakes()
     elif action == "cheatsheet":
         content = sheet(
@@ -635,6 +692,11 @@ def study(db, course, action, **kw):
             (course, current),
         ).fetchone()
         feedback = json.loads(a["feedback"])
+        log = db.execute(
+            "SELECT mastery_level,mistake_tag,note,card_id FROM review_logs WHERE attempt_id=?",
+            (a["id"],),
+        ).fetchone()
+        out["srs"] = dict(log) if log else None
         review = "Compare prediction to result" if en else "对照预判与结果"
         out.update(
             answer=answer,

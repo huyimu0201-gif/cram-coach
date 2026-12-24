@@ -7,10 +7,13 @@ from contextlib import closing
 from .db import connect, config
 from .ingest import ingest
 from .search import page, search
-from . import learn
+from . import learn, mock_exam, srs, tutor
+from .graph import graph
 
 
 def setup(db, course, args):
+    if "exam_date" in args:
+        args["exam"] = args["exam_date"]
     if not course.strip() or len(course) > 120 or not course.isprintable():
         raise ValueError("Invalid course")
     db.execute("INSERT OR IGNORE INTO courses(name) VALUES (?)", (course,))
@@ -29,6 +32,19 @@ def setup(db, course, args):
         if key == "exam" and value:
             date.fromisoformat(value)
         db.execute(f"UPDATE courses SET {key}=? WHERE name=?", (value, course))
+    if "exam" in args:
+        srs.reschedule(db, course)
+
+
+def anki_package(data, course):
+    with closing(connect(data)) as db:
+        db.execute("BEGIN")
+        return srs.export_anki(db, course)
+
+
+def check_course(db, course):
+    if not db.execute("SELECT 1 FROM courses WHERE name=?", (course,)).fetchone():
+        raise LookupError("Unknown course")
 
 
 def handle(data, action, course="", **args):
@@ -103,11 +119,16 @@ def handle(data, action, course="", **args):
             )
         from .engine import study
 
+        check_course(db, course)
+        if action in tutor.ACTIONS:
+            return tutor.dispatch(db, data, course, action, args)
+        if action in mock_exam.ACTIONS:
+            return mock_exam.dispatch(db, course, action, args)
         db.execute("BEGIN IMMEDIATE")
-        if not db.execute(
-            "select name from courses where name=?", (course,)
-        ).fetchone():
-            raise LookupError("Unknown course")
+        if action == "graph":
+            return graph(db, course)
+        if action in srs.ACTIONS:
+            return srs.dispatch(db, course, action, args)
         if action in learn.ACTIONS:
             return learn.dispatch(db, data, course, action, args)
         return study(db, course, action, **args)
@@ -117,6 +138,26 @@ def model(data, task, course="", cancel=None, on_delta=None, **kwargs):
     from . import providers
 
     event = cancel or threading.Event()
+    if task in tutor.ACTIONS:
+        return tutor.request(data, course, task, event, on_delta=on_delta, **kwargs)
+    if task in {"mock_create", "mock_submit"}:
+
+        def ask(name, material, instruction):
+            result = providers.run(data, name, material, event, instruction=instruction)
+            if event.is_set():
+                raise ValueError("Cancelled")
+            if result["provider"] != "offline":
+                return result["text"]
+
+        with closing(connect(data)) as db, db:
+            check_course(db, course)
+            result = mock_exam.dispatch(
+                db, course, task, kwargs, None if kwargs.get("offline") else ask
+            )
+            if event.is_set():
+                db.rollback()
+                return dict(error="Cancelled")
+            return result
     if task in learn.TASKS:
         return learn.request(data, course, task, event, on_delta=on_delta, **kwargs)
     if task == "doctor":

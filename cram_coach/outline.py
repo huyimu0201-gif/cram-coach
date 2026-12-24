@@ -183,10 +183,15 @@ def _relink(db, course, previous):
         if len(old) == len(new) == 1 and old != new:
             renamed[old[0]] = new[0]
     db.executemany(
-        """UPDATE concepts SET (assessment, mastery) =
-        (SELECT assessment, mastery FROM concepts WHERE id=?) WHERE id=?""",
+        """UPDATE concepts SET (assessment, mastery, mastery_level) =
+        (SELECT assessment, mastery, mastery_level FROM concepts WHERE id=?) WHERE id=?""",
         renamed.items(),
     )
+    for table in ("srs_cards", "tutor_sessions"):
+        db.executemany(
+            f"UPDATE {table} SET concept_id=? WHERE course=? AND concept_id=?",
+            [(new, course, old) for old, new in renamed.items()],
+        )
     # Keep the exact question order and step even after a split. In that case
     # each item is attributed independently, only if its page identifies a topic.
     batch = db.execute(

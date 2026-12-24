@@ -4,11 +4,12 @@ import re
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import unquote
 from threading import Thread, Event, Condition
 from dataclasses import dataclass, field
 from .db import connect
 from .search import preview
-from .service import handle, model
+from .service import anki_package, handle, model
 
 STATIC = Path(__file__).with_name("static")
 TYPES = {
@@ -113,6 +114,10 @@ class Handler(BaseHTTPRequestHandler):
         )
         self.send_response(status)
         self.send_header("Content-Type", mime)
+        if mime == "application/octet-stream":
+            self.send_header(
+                "Content-Disposition", 'attachment; filename="cram-coach.apkg"'
+            )
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -143,6 +148,17 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return self.send({}, 403)
         path = self.path.split("?")[0]
+        if path.startswith("/export/anki/"):
+            try:
+                course = unquote(path.removeprefix("/export/anki/"), errors="strict")
+                package = anki_package(self.server.jobs.data, course)
+            except LookupError:
+                return self.send(dict(error="No cards"), 404)
+            except ValueError:
+                return self.send(dict(error="Invalid course"), 400)
+            except Exception:
+                return self.send(dict(error="Operation failed"), 500)
+            return self.send(package, mime="application/octet-stream")
         if path.startswith("/events/"):
             jobs = self.server.jobs
             with jobs.lock:

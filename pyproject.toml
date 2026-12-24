@@ -4,7 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cram-coach"
-version = "2.0.0"
+version = "3.0.0"
+dependencies = ["fsrs>=6.3.4,<7", "genanki>=0.13.1,<0.14", "tzlocal>=5"]
 requires-python = ">=3.11"
 description = "Local-first exam practice with page citations"
 readme = "README.md"

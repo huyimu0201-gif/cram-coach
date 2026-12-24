@@ -1,12 +1,14 @@
 import argparse
 import json
+import re
 import signal
 import sys
 import threading
 from pathlib import Path
 from .db import DEFAULT
 from .learn import ACTIONS, TASKS
-from .service import handle, model
+from .service import anki_package, handle, model
+from . import mock_exam, srs, tutor
 
 
 class Parser(argparse.ArgumentParser):
@@ -29,11 +31,57 @@ def arguments():
     commands = p.add_subparsers(dest="action", required=True)
     base = (
         "serve demo courses setup ingest doctor settings status next submit-intuition "
-        "grade confidence variant tag cheatsheet search info issues ask page"
+        "grade confidence variant tag cheatsheet search info issues ask page graph export-anki"
     ).split()
-    for name in base + sorted(ACTIONS | TASKS):
+    for name in base + sorted(
+        ACTIONS | TASKS | tutor.ACTIONS | mock_exam.ACTIONS | srs.ACTIONS
+    ):
         q = commands.add_parser(name, aliases=["plan"] if name == "panorama" else [])
         common(q)
+        if name == "export-anki":
+            q.add_argument("-o", "--output", type=Path)
+        if name in tutor.ACTIONS:
+            if name == "tutor_start":
+                q.add_argument("id", type=int)
+                q.add_argument("--mode", choices=["interactive", "quick_card"])
+                q.add_argument("--pages", nargs="+", type=int)
+            else:
+                q.add_argument("session_id", type=int)
+            if name in {"tutor_reply", "tutor_followup"}:
+                q.add_argument("message")
+        if name == "review_queue":
+            q.add_argument("--limit", type=int)
+        if name == "review":
+            q.add_argument("card_id", type=int)
+        if name in {"grade", "tutor_reply", "review"}:
+            q.add_argument(
+                "--mastery-level", type=int, choices=range(6), required=name == "review"
+            )
+            q.add_argument("--mistake-tag", choices=sorted(srs.MISTAKE_TAGS))
+            q.add_argument("--note")
+            q.add_argument("--timezone")
+            q.add_argument("--day-start", type=int)
+            q.add_argument("--duration-ms", type=int)
+        if name == "mock_create":
+            q.add_argument("--count", type=int)
+            q.add_argument("--duration-min", type=int)
+            q.add_argument("--total-points", type=int)
+            q.add_argument("--title")
+        if name in {"mock_get", "mock_save", "mock_submit"}:
+            q.add_argument("exam_id", type=int)
+        if name == "mock_save":
+            q.add_argument("item_id", type=int)
+            q.add_argument("--student-answer")
+            q.add_argument("--revision", type=int)
+            q.add_argument("--flagged", action=argparse.BooleanOptionalAction)
+            q.add_argument("--guessed", action=argparse.BooleanOptionalAction)
+            q.add_argument("--mistake-tag")
+        if name == "mock_submit":
+            q.add_argument("--tier", choices=["core", "light"])
+        if name in tutor.ACTIONS | {"mock_create", "mock_submit"}:
+            q.add_argument(
+                "--offline", action="store_true", help="Use local teaching and grading"
+            )
         if name in ("ingest", "setup"):
             q.add_argument("--template")
             q.add_argument("--exam")
@@ -97,7 +145,7 @@ def arguments():
                 help="Prioritize related page IDs",
             )
         if name == "grade":
-            q.add_argument("--uncertain", action="store_true")
+            q.add_argument("--uncertain", action="store_true", default=None)
         if name == "confidence":
             group = q.add_mutually_exclusive_group(required=True)
             group.add_argument("--uncertain", action="store_true")
@@ -168,10 +216,16 @@ def main():
                 a["card"] = parse_json(raw)
             elif "note" not in a:
                 raise ValueError("Supply a note or card")
-        if action in TASKS:
+        if action in TASKS | tutor.ACTIONS | {"mock_create", "mock_submit"}:
             a["task"] = action
             action = "ask"
-        if action == "ask":
+        if action == "export-anki":
+            name = re.sub(r"[^\w-]", "_", course)
+            output = a.get("output", Path(name + ".apkg"))
+            package = anki_package(data, course)
+            output.write_bytes(package)
+            result = dict(file=str(output), bytes=len(package))
+        elif action == "ask":
             result = run_model(data, course, **a)
             if result.get("error"):
                 code = 2

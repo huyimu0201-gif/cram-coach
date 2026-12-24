@@ -118,8 +118,16 @@ def dispatch(db, data, course, action, args):
         if type(level) is not int or not 0 <= level <= (2 if action == "assess" else 3):
             raise ValueError("Invalid level")
         db.execute(f"UPDATE concepts SET {field}=? WHERE id=?", (level, cid))
+        if action == "mastery":
+            db.execute("UPDATE concepts SET mastery_level=NULL WHERE id=?", (cid,))
         return topic(db, course, cid)
     if action == "practice":
+        if db.execute(
+            """SELECT 1 FROM tutor_sessions WHERE course=? AND concept_id=?
+               AND mode='interactive' GROUP BY concept_id HAVING sum(status='completed')=0""",
+            (course, cid),
+        ).fetchone():
+            raise ValueError("Complete the explanation check first")
         items = questions(db, course, cid)
         if not items:
             raise LookupError("No questions")
