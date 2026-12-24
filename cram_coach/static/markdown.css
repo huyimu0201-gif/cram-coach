@@ -1,0 +1,107 @@
+.markdown {
+  --md-positive:color-mix(in srgb,#159d79 64%,var(--ink));
+  --md-negative:color-mix(in srgb,#ec5d56 67%,var(--ink));
+  min-width:0;
+  max-width:100%;
+  line-height:1.84;
+  overflow-wrap:anywhere;
+  white-space:normal;
+  text-align:start;
+}
+.markdown > * { margin:0; min-width:0; max-width:100% }
+.markdown > * + * { margin-block-start:.72em }
+.markdown :is(h1,h2,h3,h4,h5,h6) { font-family:inherit; font-weight:650; line-height:1.5; letter-spacing:normal; text-wrap:balance }
+.markdown :is(h1,h2,h3,h4,h5,h6):not(:first-child) { margin-block-start:1.35em }
+.markdown h1 { font-size:1.38em }
+.markdown h2 { font-size:1.22em }
+.markdown h3 { font-size:1.1em }
+.markdown :is(h4,h5,h6) { font-size:1em }
+.markdown strong { display:inline; font:inherit; font-weight:700; letter-spacing:normal }
+.markdown :is(ul,ol) { padding-inline-start:1.55em }
+.markdown li+li,.markdown li :is(ul,ol),.markdown blockquote p+p { margin-block:.36em 0 }
+.markdown li::marker { font-weight:600; color:var(--accent) }
+.markdown blockquote { padding:.4em 1em; color:var(--mute); border-inline-start:2px solid var(--accent) }
+.markdown hr { border:none; border-top:1px solid var(--line) }
+.markdown .md-cite,.markdown .md-unverified {
+  display:inline-block;
+  max-width:100%;
+  white-space:normal;
+  overflow-wrap:anywhere;
+  color:var(--accent);
+  background:var(--tint);
+  border:none;
+  border-radius:.6em;
+  padding:.22em .6em;
+  margin-inline:.14em;
+  font:550 .83em/1.45 system-ui,sans-serif;
+  vertical-align:baseline;
+}
+.markdown button.md-cite:hover { background:var(--solid); color:#fff }
+.markdown .md-unverified { color:var(--warm); background:transparent; text-decoration:underline dotted }
+.markdown .md-extra,.markdown .md-guess {
+  font-size:.83em;
+  padding:.15em .24em;
+  margin-inline-end:.15em;
+  border-radius:.42em;
+  background:color-mix(in srgb,#ffc936 19%,transparent);
+}
+.markdown .md-guess { background:color-mix(in srgb,var(--warm) 17%,transparent) }
+.markdown :is(.md-wrong,.md-right) {
+  --rail:var(--md-negative);
+  border-inline-start:2px solid var(--rail);
+  background:color-mix(in srgb,var(--rail) 6%,transparent);
+  border-radius:0 .6em .6em 0;
+  padding:.54em .9em;
+}
+.markdown span:is(.md-wrong,.md-right) { display:block }
+.markdown .md-right { --rail:var(--md-positive) }
+.markdown .md-wrong+.md-right { margin-block-start:.36em }
+.markdown .md-table { overflow-x:auto; border-radius:12px; background:var(--paper) }
+.markdown table { width:100%; border-collapse:collapse; font-size:.93em }
+.markdown th,.markdown td { min-width:6em; padding:.65em 1em; text-align:start; vertical-align:top }
+.markdown th { color:var(--accent); background:var(--tint); font-weight:600 }
+.markdown tr+tr td { border-top:1px solid var(--line) }
+.markdown .md-raw {
+  padding:.13em .34em;
+  border-radius:.36em;
+  font: .9em/1.6 Consolas,monospace;
+  background:color-mix(in srgb,var(--mute) 12%,transparent);
+  white-space:pre-wrap;
+}
+.markdown .md-code { overflow:auto; max-height:min(52vh,34rem); border-radius:13px; background:var(--paper) }
+.markdown .md-code-head {
+  position:sticky;
+  inset:0 0 auto;
+  z-index:1;
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:1em;
+  padding:.5em .8em .5em 1.2em;
+  color:var(--mute);
+  background:var(--side);
+  font:500 12px/1.45 system-ui,sans-serif;
+}
+.markdown .md-code-head span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.markdown .md-copy { border:none; background:var(--card); font:inherit; color:var(--accent); padding:.36em .78em; flex:none }
+.markdown .md-copy:hover { background:var(--tint) }
+.markdown .md-code pre {
+  margin:0;
+  max-height:none;
+  padding:1.05em 1.2em;
+  overflow:auto;
+  border-radius:0;
+  tab-size:4;
+  white-space:pre;
+  font:14px/1.68 Consolas,monospace;
+}
+.markdown pre code { font:inherit; white-space:inherit }
+.markdown .md-math { max-width:100%; overflow-x:auto; display:inline-block; vertical-align:middle; line-height:1.3 }
+.markdown .md-math.md-display { display:block; padding:.5em 0 }
+.markdown .md-math .katex { font-size:1.1em; overflow-wrap:normal; word-break:normal }
+.markdown .md-math .katex-display { margin:.3em auto; min-width:max-content }
+@media(max-width:540px) {
+  .markdown { line-height:1.76 }
+  .markdown :is(th,td) { padding:.5em .7em }
+  .markdown .md-code pre { font-size:13px; padding:1em }
+}

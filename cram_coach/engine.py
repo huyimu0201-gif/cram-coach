@@ -199,9 +199,18 @@ def variant(db, q, en, heat):
         if not norm(answer):
             raise ValueError("Cannot verify this point")
     return db.execute(
-        """insert into questions(course,page_id,stem,options,answer,label,parent)
-        values (?,?,?,?,?,?,?)""",
-        (q["course"], q["page_id"], stem, q["options"], answer, ADAPTED, q["id"]),
+        """insert into questions(course,page_id,stem,options,answer,label,parent,concept_id)
+        values (?,?,?,?,?,?,?,?)""",
+        (
+            q["course"],
+            q["page_id"],
+            stem,
+            q["options"],
+            answer,
+            ADAPTED,
+            q["id"],
+            q["concept_id"],
+        ),
     ).lastrowid
 
 
@@ -283,6 +292,14 @@ def sheet(db, course, mode, fmt, heat, en):
     lines = []
     if mode == "closed":
         lines.extend(f"{k} × {n}" for k, n in heat.most_common())
+    for row in db.execute(
+        f"""select p.filename,p.num,p.anchor,count(*) n
+        from {JOIN} join attempts a on a.course=q.course and a.qid=q.id
+        where q.course=? and a.uncertain=1 group by p.id order by n desc,p.id""",
+        (course,),
+    ):
+        label = "Uncertain" if en else "蒙对/不确定"
+        lines.append(f"{label} × {row['n']} · {row['anchor']} {citation(row)}")
     for p in db.execute(
         """select p.*,coalesce(miss.n,0) as misses from pages p left join
         (select q.page_id,count(*) n from questions q join attempts a on a.qid=q.id
@@ -347,6 +364,61 @@ def lesson(q, intuition, en, seen):
     return steps
 
 
+def sync_mastery(db, q, concept, remaining):
+    """A guessed answer is a review signal, even at a perfect score."""
+    # An older batch or generated question may still name an archived topic.
+    for candidate in (concept, q["concept_id"]):
+        if (
+            candidate is not None
+            and db.execute(
+                """SELECT 1 FROM concepts c JOIN concept_pages m ON m.concept_id=c.id
+            WHERE c.id=? AND c.course=? AND c.active AND m.page_id=?""",
+                (candidate, q["course"], q["page_id"]),
+            ).fetchone()
+        ):
+            concept = candidate
+            break
+    else:
+        concept = None
+    if concept is None:
+        # A page shared by multiple concepts does not identify a single skill.
+        if not db.execute(
+            "select 1 from concept_pages where page_id=?", (q["page_id"],)
+        ).fetchone():
+            # Practice-only clients may never have requested the outline.
+            from .outline import index
+
+            index(db, q["course"])
+        links = db.execute(
+            """select c.id from concepts c join concept_pages cp on cp.concept_id=c.id
+            where c.course=? and c.active=1 and cp.page_id=? limit 2""",
+            (q["course"], q["page_id"]),
+        ).fetchall()
+        if len(links) != 1:
+            return
+        concept = links[0][0]
+        if q["concept_id"] is not None:
+            db.execute(
+                "UPDATE questions SET concept_id=? WHERE id=?", (concept, q["id"])
+            )
+    # A later easy item cannot erase an unresolved mistake. Retrying the
+    # original or its single-condition variant can clear the same mistake.
+    unresolved = db.execute(
+        """select 1 from attempts where (uncertain or score<100) and id in (
+          select max(a.id) from concept_pages cp join questions q on q.page_id=cp.page_id
+          join attempts a on a.course=q.course and a.qid=q.id
+          where cp.concept_id=? and q.course=? and (q.concept_id is null or q.concept_id=?)
+          group by coalesce(q.parent,q.id)
+        ) limit 1""",
+        (concept, q["course"], concept),
+    ).fetchone()
+    level = 1 if unresolved else 2 if remaining or not reference(q)[0] else 3
+    db.execute(
+        "update concepts set mastery=? where id=? and course=? and active=1",
+        (level, concept, q["course"]),
+    )
+
+
 def study(db, course, action, **kw):
     en = kw.get("lang") == "en"
     c = db.execute("select * from courses where name=?", (course,)).fetchone()
@@ -357,6 +429,8 @@ def study(db, course, action, **kw):
     current = c["current"]
     step = c["step"] if current else 0
     intuition = c["intuition"]
+    concept = c["practice_concept"]
+    queue = json.loads(c["practice_queue"])
 
     def question():
         return db.execute(
@@ -379,9 +453,20 @@ def study(db, course, action, **kw):
 
     heat = mistakes()
     content = None
-    if action == "next":
+    if action == "practice":
+        concept = kw["concept_id"]
+        qids = kw["qids"]
+        if not 1 <= len(qids) <= 3 or len(set(qids)) != len(qids):
+            raise ValueError("Choose one to three questions")
+        current, *queue = qids
+        step, intuition = 1, ""
+    elif action == "next":
         if step in (0, 6):
-            current = choose(db, course, sprint, en)
+            if queue:
+                current = queue.pop(0)
+            else:
+                concept = None
+                current = choose(db, course, sprint, en)
             step, intuition = 1, ""
         elif step in (1, 2, 5):
             step += 1
@@ -399,28 +484,41 @@ def study(db, course, action, **kw):
         ) or not re.search(r"[^\W\d_]", intuition):
             raise ValueError("Predict in words, without formulas")
         step = 4
-    elif action == "grade":
-        if step != 4 or not intuition:
-            raise ValueError("Submit intuition before grading")
-        response = required(kw.get("answer"))
-        score, tag, lines = grade(q, response, en)
+    elif action in ("grade", "confidence"):
+        uncertain = kw.get("uncertain", False if action == "grade" else None)
+        if type(uncertain) is not bool:
+            raise ValueError("Confidence must be a boolean")
+        if action == "grade":
+            if step != 4 or not intuition:
+                raise ValueError("Submit intuition before grading")
+            response = required(kw.get("answer"))
+            score, tag, lines = grade(q, response, en)
+            db.execute(
+                "insert into attempts(course,qid,response,score,mistake_tag,feedback) values (?,?,?,?,?,?)",
+                (
+                    course,
+                    current,
+                    response,
+                    score,
+                    tag,
+                    json.dumps(lines, ensure_ascii=False),
+                ),
+            )
+            db.execute(
+                "insert or ignore into taught(course,anchor) values (?,?)",
+                (course, q["anchor"]),
+            )
+            step = 5
+        elif step < 5:
+            raise ValueError("Grade first")
         db.execute(
-            "insert into attempts(course,qid,response,score,mistake_tag,feedback) values (?,?,?,?,?,?)",
-            (
-                course,
-                current,
-                response,
-                score,
-                tag,
-                json.dumps(lines, ensure_ascii=False),
-            ),
+            """update attempts set uncertain=?, mistake_tag=case when score<100
+            then mistake_tag when ? then 'uncertain' else '' end
+            where id=(select max(id) from attempts where course=? and qid=?)""",
+            (uncertain, uncertain, course, current),
         )
-        db.execute(
-            "insert or ignore into taught(course,anchor) values (?,?)",
-            (course, q["anchor"]),
-        )
+        sync_mastery(db, q, concept, queue)
         heat = mistakes()
-        step = 5
     elif action == "variant":
         if step < 5 or q["parent"]:
             raise ValueError("Complete an original question first")
@@ -445,8 +543,9 @@ def study(db, course, action, **kw):
         raise ValueError("Unknown study action")
     if action not in ("status", "cheatsheet"):
         db.execute(
-            "update courses set current=?,step=?,intuition=? where name=?",
-            (current, step, intuition, course),
+            """update courses set current=?,step=?,intuition=?,
+            practice_concept=?,practice_queue=? where name=?""",
+            (current, step, intuition, concept, json.dumps(queue), course),
         )
         q = question()
     score = db.execute(
@@ -485,6 +584,9 @@ def study(db, course, action, **kw):
         rubric_label="",
         review="",
         mistake_tag="",
+        uncertain=False,
+        practice_concept=concept,
+        practice_remaining=len(queue),
     )
     if content is not None:
         out["content"] = content
@@ -539,6 +641,7 @@ def study(db, course, action, **kw):
             feedback=feedback,
             graded_score=a["score"],
             mistake_tag=a["mistake_tag"],
+            uncertain=bool(a["uncertain"]),
             rubric_label=RUBRIC if RUBRIC in feedback else "",
             review=f"🟡 {review} · {intuition} → {answer} {citation(q)}",
         )

@@ -1,9 +1,11 @@
 import json
 import secrets
+import re
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Thread, Event, Lock
+from threading import Thread, Event, Condition
+from dataclasses import dataclass, field
 from .db import connect
 from .search import preview
 from .service import handle, model
@@ -14,49 +16,89 @@ TYPES = {
     ".css": "text/css",
     ".html": "text/html",
     ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
 }
+
+
+@dataclass
+class Job:
+    stop: Event = field(default_factory=Event)
+    chunks: list = field(default_factory=list)
+    result: dict | None = None
+
+    def state(self):
+        if self.stop.is_set():
+            return dict(state="cancelled")
+        return dict(
+            state="done" if self.result is not None else "running", result=self.result
+        )
 
 
 class Jobs:
     def __init__(self, data):
         self.data = data
         self.table = {}
-        self.lock = Lock()
+        self.lock = Condition()
 
     def start(self, params):
         key = secrets.token_hex(16)
-        stop = Event()
+        job = Job()
         with self.lock:
             if len(self.table) >= 64:
                 stale = next(
-                    (k for k, v in self.table.items() if v[1] is not None), None
+                    (k for k, v in self.table.items() if v.result is not None), None
                 )
                 if stale is None:
                     raise ValueError("Busy")
                 del self.table[stale]
-            self.table[key] = (stop, None)
+            self.table[key] = job
+
+        def publish(chunk):
+            with self.lock:
+                if not job.stop.is_set():
+                    job.chunks.append(chunk)
+                    self.lock.notify_all()
 
         def work():
             try:
-                result = model(self.data, cancel=stop, **params)
+                result = model(self.data, cancel=job.stop, on_delta=publish, **params)
             except Exception:
                 result = {"error": "Task unavailable. Check study step or provider."}
             with self.lock:
-                self.table[key] = (stop, result)
+                job.result = result
+                self.lock.notify_all()
 
         Thread(target=work, daemon=True).start()
         return dict(job=key)
 
     def poll(self, key, cancel):
         with self.lock:
-            stop, result = self.table[key]
-            if cancel:
-                stop.set()
-            if stop.is_set():
-                return dict(state="cancelled")
-            return dict(
-                state="done" if result is not None else "running", result=result
-            )
+            job = self.table[key]
+            if cancel and job.result is None:
+                job.stop.set()
+                self.lock.notify_all()
+            return job.state()
+
+    def events(self, job):
+        pos = 0
+        while True:
+            with self.lock:
+                self.lock.wait_for(
+                    lambda: len(job.chunks) > pos
+                    or job.result is not None
+                    or job.stop.is_set(),
+                    10,
+                )
+                chunks = job.chunks[pos:]
+                pos += len(chunks)
+                state = job.state()
+            if chunks and state["state"] != "cancelled":
+                yield dict(delta="".join(chunks))
+            if state["state"] != "running":
+                yield state
+                return
+            if not chunks:
+                yield state
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -78,8 +120,13 @@ class Handler(BaseHTTPRequestHandler):
             "Content-Security-Policy",
             "default-src 'self'; img-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         )
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except ConnectionError:
+            # Reloading or switching views can abandon an in-flight preview.
+            # The peer is gone, so a second response cannot be delivered.
+            self.close_connection = True
 
     def allowed(self):
         host = self.headers.get("Host")
@@ -96,17 +143,41 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return self.send({}, 403)
         path = self.path.split("?")[0]
+        if path.startswith("/events/"):
+            jobs = self.server.jobs
+            with jobs.lock:
+                job = jobs.table.get(path[8:])
+            if not job:
+                return self.send({}, 404)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            try:
+                for item in jobs.events(job):
+                    self.wfile.write(
+                        (
+                            "data: " + json.dumps(item, ensure_ascii=False) + "\n\n"
+                        ).encode()
+                    )
+                    self.wfile.flush()
+            except (ConnectionError, TimeoutError):
+                job.stop.set()
+            return
         name = "index.html" if path == "/" else path[1:]
-        f = STATIC / name
-        if (
-            not STATIC.exists()
-            or name not in {x.name for x in STATIC.iterdir()}
-            or f.suffix not in TYPES
-            or f.is_symlink()
-            or f.resolve().parent != STATIC.resolve()
+        if not re.fullmatch(
+            r"[\w-]+\.(?:js|html|css|svg)|vendor/katex/(?:katex\.min\.(?:css|js)|fonts/[\w-]+\.woff2)",
+            name,
+            re.ASCII,
         ):
             return self.send({}, 404)
-        self.send(f.read_bytes(), mime=TYPES[f.suffix] + "; charset=utf-8")
+        f = STATIC / name
+        if not f.is_file() or f.is_symlink() or f.resolve() != STATIC.resolve() / name:
+            return self.send({}, 404)
+        charset = "" if f.suffix == ".woff2" else "; charset=utf-8"
+        self.send(f.read_bytes(), mime=TYPES[f.suffix] + charset)
 
     def do_POST(self):
         if (
@@ -117,7 +188,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send({}, 403)
         try:
             n = int(self.headers.get("Content-Length", 0))
-            if not 0 < n <= 100000:
+            if not 0 < n <= 1000000:
                 raise ValueError()
             p = json.loads(self.rfile.read(n))
             action = p.pop("action")
@@ -137,6 +208,8 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 out = handle(jobs.data, action, **p)
             self.send(out)
+        except ConnectionError:
+            self.close_connection = True
         except KeyError:
             self.send(dict(error="Missing field"), 400)
         except LookupError:

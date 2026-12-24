@@ -1,6 +1,7 @@
 import {t,el,box,text,btn,input,dialog,modal,toast} from './ui.js'
 
 const paths={
+  palette:'M12 2a10 10 0 1 0 0 20c4 0 2-4 2-5 0-4 8 0 8-6 0-5-4-9-10-9ZM7 10h1m3-4h1m4 2h1M6 14h1',
   search:'M18 10a8 8 0 1 1-16 0 8 8 0 0 1 16 0M16 16l6 6',
   add:'M12 4v16M4 12h16',
   model:'M4 7h6m4 0h6M4 17h11m4 0h1M10 4v6M16 14v6',
@@ -37,9 +38,10 @@ const shortcut=/Mac|iPhone|iPad/.test(navigator.platform)?'⌘':'Ctrl'
 export const keycap=key=>el('kbd','',key)
 export const searchHint=()=>keycap(shortcut+' K')
 
-export function composer(predict,submit){
+export function composer(predict,submit,key){
   const hint=predict?t('不用公式，用一句话描述你的预判。','Predict in words, without formulas.'):t('写出你的答案和关键步骤','Your answer and reasoning')
-  const field=input('',hint,'area')
+  const field=input(localStorage.getItem(key)||'',hint,'area')
+  field.oninput=()=>localStorage.setItem(key,field.value)
   field.setAttribute('aria-label',hint)
   field.maxLength=12000
   const send=btn(predict?t('提交预判，解锁推导','Unlock reasoning'):t('提交批改','Check answer'),async()=>{
@@ -48,6 +50,7 @@ export function composer(predict,submit){
       return toast(hint)
     }
     await submit(field.value)
+    localStorage.removeItem(key)
   },'primary')
   send.append(icon('arrow'))
   field.onkeydown=e=>{

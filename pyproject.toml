@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cram-coach"
-version = "1.0.0"
+version = "2.0.0"
 requires-python = ">=3.11"
 description = "Local-first exam practice with page citations"
 readme = "README.md"
@@ -21,4 +21,4 @@ cram-coach = "cram_coach.cli:main"
 include = ["cram_coach*"]
 
 [tool.setuptools.package-data]
-cram_coach = ["static/*", "demo/*/*"]
+cram_coach = ["static/*", "static/vendor/katex/*", "static/vendor/katex/fonts/*.woff2", "demo/*/*"]

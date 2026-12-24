@@ -1,4 +1,4 @@
-# Cram Coach 1.0
+# Cram Coach 2.0
 
 [简体中文](README_CN.md) · [Agent CLI](AGENT_GUIDE.md) · [Design decisions](DECISIONS.md)
 
@@ -10,11 +10,20 @@ Use Python 3.11+ with SQLite FTS5 trigram support. Run inside a fresh virtual en
 
 ```sh
 python -m pip install -e .
-cram-coach demo
-cram-coach serve
+cram-coach serve --demo
 ```
 
 Open [127.0.0.1:8765](http://127.0.0.1:8765). Choose **Orbit** for a formula exercise or **Harbor** for recall practice from notes alone. The fictional materials are in Chinese. Switch interface language with EN or 中文. Ctrl/Cmd+K searches courses, anchors and pages. The demo creates temporary noise fixtures, including a 51 MiB placeholder, and leaves existing courses unchanged.
+
+## Learn and practice
+
+Try the second Orbit topic for a complete offline lesson on perimeter, including page citations, equations and a recall check.
+
+Open **Learn** to see files and anchors with linked pages. Self-rate each topic, set the exam date and daily hours, then open the overview. Prerequisites come first. Priority and weakness break ties. The final three days emphasize three-star topics and their prerequisites. The daily plan allocates 50%, 30% and 20% of available minutes to learning, reinforcement and timed practice. It counts today through the eve of the exam, with one session on exam day if needed.
+
+Read sources offline or copy the fenced lesson request. Optional model actions merge page summaries (title, anchor and up to 200 characters per page), teach from the selected pages (12,000 body characters by default), answer follow-ups and explain from another angle. Follow-ups and re-explanations include card excerpts and up to 12 recent messages, each group capped at 6,000 characters. Your notes stay local. Previous cards and notes displaced by a merge remain in the archive. Click a source badge to verify the page. The recall check compares wording and offers a hint before showing the reference for self-assessment.
+
+Practice starts with up to three nearby questions. With no matching bank, you can request generated questions and review their source. Flag guesses even after a correct answer to keep them in review and on the sheet. The score stays unchanged. Stars are estimates. Saved progress migrates on first open. Back up the data directory before upgrading. Unsent drafts stay in this browser profile.
 
 ## Import
 
@@ -57,7 +66,8 @@ light_model = ""
 core_model = ""
 base_url = "https://api.openai.com/v1"
 local_url = "http://127.0.0.1:11434/v1"
-timeout = 90
+timeout = 180
+context_limit = 12000
 
 [ingest]
 max_mb = 50
@@ -73,7 +83,21 @@ domain_anchor = 'Rule|Step|流程'
 
 Optional ingest fields question_pattern, option_pattern, answer_pattern and analysis_pattern accept trusted regexes. Use capture group 1 for question, answer and analysis. Options preserve the whole line. A template name under ingest.anchors selects its anchor regex.
 
-Routes are offline, openai, local, codex, agy and cli. Both HTTP routes expect chat/completions below a compatible base URL. For Ollama, LM Studio or vLLM select local and enter the served model name. For openai set CRAM_COACH_API_KEY privately or use providers.api_key in local TOML. Verify endpoints before saving or testing. Environment variables CRAM_COACH_ plus uppercase field names override generated [web] settings, then [providers]. Light covers diagnostic and rubric requests. Core covers explain, grade and variant. The bridge produces a copyable fenced prompt. Review it before sharing. Suspicious material blocks automatic transmission. Detection is heuristic.
+### Pick a connection
+
+Choose a route under **Providers**, save, then run a connection test. The top diagnostic checks CLI flags and Doubao sign-in. CLI tools can contact third-party servers. Only use materials you may share. Windows examples below require a trusted installation source. Inspect downloaded scripts before running them.
+
+| Route | Install | Sign in or prepare | Verify |
+|---|---|---|---|
+| [Doubao](https://www.npmjs.com/package/@bytedance/doubao-cli) | `npm install -g @bytedance/doubao-cli` | `doubao auth login` | `doubao auth status --verify` |
+| [Claude Code](https://code.claude.com/docs/en/setup) | `winget install Anthropic.ClaudeCode` | `claude auth login` | `claude auth status` |
+| [Codex](https://developers.openai.com/codex/cli/) | `npm install -g @openai/codex` | `codex login` | `codex login status` |
+| [Antigravity](https://antigravity.google/docs/getting-started/) | `irm https://antigravity.google/cli/install.ps1 -OutFile install.ps1` | Review and run `.\install.ps1` | `agy login` then `agy --help` |
+| [Ollama](https://ollama.com/download) | Install the app | `ollama pull qwen3:4b` | `ollama list`, select local and enter `qwen3:4b` |
+| [Custom CLI](AGENT_GUIDE.md) | Install a trusted tool | Configure [cli] below and sign in per vendor | Select cli and test |
+| Offline | No install | Select offline | Copy and review the fenced prompt |
+
+For HTTP, create a key with your chosen provider, set the exact compatible base URL and model, then enter the key and save. Use [OpenAI](https://platform.openai.com/api-keys) `https://api.openai.com/v1`, [DeepSeek](https://api-docs.deepseek.com/) `https://api.deepseek.com`, [Gemini](https://ai.google.dev/gemini-api/docs/openai) `https://generativelanguage.googleapis.com/v1beta/openai/` or your trusted gateway's HTTPS base. The client appends `/chat/completions`. Both HTTP routes support SSE. CLI and bridge replies arrive together. Settings return only key presence. The file is private, unencrypted and tied to the endpoint. With environment overrides set both CRAM_COACH_API_KEY and CRAM_COACH_BASE_URL for a custom endpoint. Environment fields take precedence over [web] then [providers]. Light handles diagnostics and rubrics. Core handles lessons, conversations, generation and practice assistance. Suspicious material triggers a local bridge instead. This check is heuristic.
 
 ```toml
 [cli]
@@ -82,7 +106,7 @@ args = []
 input_mode = "stdin"
 strip_ansi = true
 env_passthrough = []
-timeout = 90
+timeout = 180
 ```
 
 Use doctor for installed flags and the settings connection test for a live check. CLI processes run serially per process with a fresh read-only working directory. This does not confine access elsewhere or prevent a CLI from contacting remote services. Use trusted executables only. Prefer stdin or file with a standalone {file} argument. Explicit arg mode with {prompt} exposes material in process listings. No shell scripts on Windows. Do not run as root.
@@ -96,9 +120,13 @@ python -m pip install -e ".[dev]"
 python -m pytest -q
 ```
 
-With Playwright and Chromium already installed, run `python tests/browser_smoke.py --demo`. CI uses synthetic data and mock processes. It requires no model access.
+With Playwright and Chromium installed, run `python tests/browser_smoke.py --demo` for practice and `python tests/browser_v2.py` for guided learning, including a streaming loopback model. Tests require no live model account.
 
 ## Credits
+
+[Obsidian Prism](https://github.com/RMvdesi/obsidian-prism), [Codex Prism](https://github.com/XiGuaOhh/codex-prism) and [Transitions.dev](https://transitions.dev/) informed the palettes, glass overlays and motion. All workspace styles were implemented independently.
+
+[ZhehanLiu0916](https://github.com/ZhehanLiu0916/final-exam-review-skill) informed self-ratings, six-part teaching, quick checks and time planning. [asukaneko](https://github.com/asukaneko/university-final-review-skill) (MIT) inspired subject-specific explanations, priority estimates and recall. [Fy1ng](https://github.com/Fy1ng/FinalExam-Reviewer-SKILL) informed dependency ordering, completeness checks and confidence states at a conceptual level only. No code, prompts or templates from these repositories were copied. [KaTeX](https://katex.org/) 0.19.1 (MIT) is bundled with its [license](cram_coach/static/vendor/katex/LICENSE).
 
 [ZeKaiNie/universal-examprep-skill](https://github.com/ZeKaiNie/universal-examprep-skill) (MIT) inspired the six stages, provenance, material fences and progress line. [HKUDS/DeepTutor](https://github.com/HKUDS/DeepTutor) (Apache-2.0) informed guided study and provider settings.
 

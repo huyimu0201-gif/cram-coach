@@ -7,16 +7,21 @@ from contextlib import closing
 from .db import connect, config
 from .ingest import ingest
 from .search import page, search
+from . import learn
 
 
 def setup(db, course, args):
     if not course.strip() or len(course) > 120 or not course.isprintable():
         raise ValueError("Invalid course")
     db.execute("INSERT OR IGNORE INTO courses(name) VALUES (?)", (course,))
-    for key in ("template", "exam", "mode", "weights"):
+    for key in ("template", "exam", "mode", "weights", "daily_hours"):
         if key not in args:
             continue
         value = args[key]
+        if key == "daily_hours" and (
+            type(value) not in (int, float) or not 0 < value <= 24
+        ):
+            raise ValueError("Invalid study hours")
         if key == "template" and value not in ("stem_formula", "domain_anchor"):
             raise ValueError("Unknown template")
         if key == "mode" and value not in ("open", "closed"):
@@ -32,7 +37,7 @@ def handle(data, action, course="", **args):
     if action == "settings":
         return providers.settings(data)
     if action == "save":
-        return providers.save(data, args["values"])
+        return providers.save(data, args["values"], api_key=args.get("api_key"))
     if action == "doctor":
         return providers.doctor()
     with closing(connect(data)) as db, db:
@@ -41,7 +46,7 @@ def handle(data, action, course="", **args):
                 courses=[
                     dict(r)
                     for r in db.execute(
-                        "SELECT name,mode,exam,template,weights FROM courses ORDER BY name"
+                        "SELECT name,mode,exam,template,weights,daily_hours FROM courses ORDER BY name"
                     )
                 ]
             )
@@ -103,15 +108,19 @@ def handle(data, action, course="", **args):
             "select name from courses where name=?", (course,)
         ).fetchone():
             raise LookupError("Unknown course")
+        if action in learn.ACTIONS:
+            return learn.dispatch(db, data, course, action, args)
         return study(db, course, action, **args)
 
 
-def model(data, task, course="", cancel=None, **kwargs):
+def model(data, task, course="", cancel=None, on_delta=None, **kwargs):
     from . import providers
 
     event = cancel or threading.Event()
+    if task in learn.TASKS:
+        return learn.request(data, course, task, event, on_delta=on_delta, **kwargs)
     if task == "doctor":
-        return providers.doctor()
+        return providers.doctor(cancel=event)
     if task in ("test", "test_light"):
         material = {}
     else:
@@ -145,4 +154,11 @@ def model(data, task, course="", cancel=None, **kwargs):
                 ).fetchone()
                 if row:
                     material["response"] = row[0]
-    return providers.run(data, task, material, event)
+    return providers.run(
+        data,
+        task,
+        material,
+        event,
+        on_delta=on_delta,
+        offline=bool(kwargs.get("offline")),
+    )

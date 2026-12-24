@@ -1,4 +1,25 @@
-Independent implementation. No upstream source or assets bundled.
+Independent implementation. Bundled third-party software
+
+KaTeX 0.19.1, https://github.com/KaTeX/KaTeX
+Copyright (c) 2013-2020 Khan Academy and other contributors (MIT).
+The complete license is distributed at cram_coach/static/vendor/katex/LICENSE.
+Includes the browser script, stylesheet with legacy font references removed,
+and 20 WOFF2 fonts.
+
+Teaching references (ideas only, no upstream code, templates or prompts)
+ZhehanLiu0916, https://github.com/ZhehanLiu0916/final-exam-review-skill (09fb97b)
+Self-assessment, prerequisites, lessons, recall checks and staged time planning.
+asukaneko, https://github.com/asukaneko/university-final-review-skill (c25d97f, MIT, copyright 2026)
+Discipline-specific instruction, estimated priorities and contrastive recall.
+Fy1ng, https://github.com/Fy1ng/FinalExam-Reviewer-SKILL (43dbd4a, no explicit license)
+Prerequisite-aware scheduling, card completeness and confidence states.
+
+Visual references (independent implementation, no theme source bundled)
+RMvdesi, https://github.com/RMvdesi/obsidian-prism
+XiGuaOhh, https://github.com/XiGuaOhh/codex-prism
+Transitions.dev, https://transitions.dev/
+
+Earlier teaching references
 Teaching mechanics and progress conventions: https://github.com/ZeKaiNie/universal-examprep-skill (MIT, copyright 2026 ZeKaiNie).
 Guided learning, quizzes and provider settings: https://github.com/HKUDS/DeepTutor (Apache-2.0, copyright 2025 Data Intelligence Lab, The University of Hong Kong).
 Interaction references on GitHub (design ideas only)
