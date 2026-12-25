@@ -206,18 +206,61 @@ def test_bad_shim(tmp_path, entry):
         cli.npm_entry(shim)
 
 
-def test_doctor(monkeypatch):
+@pytest.fixture
+def isolated_home(monkeypatch, tmp_path):
+    for key in ("HOME", "USERPROFILE", "CODEX_HOME"):
+        monkeypatch.setenv(key, str(tmp_path))
+
+
+def test_doctor(monkeypatch, isolated_home):
     def probe(self, args, cancel):
-        if args == ["auth", "status", "--verify"]:
-            return "已通过验证 synthetic-private"
         assert args == (["exec", "--help"] if self.name == "codex" else ["--help"])
         return " ".join(cli.PRESETS[self.name])
 
     monkeypatch.setattr(cli.CliSubprocessProvider, "probe", probe)
     report = p.doctor()
-    assert report["doubao"]["verified"]
+    assert report["doubao"]["verified"] is False
     assert "synthetic-private" not in repr(report)
     assert report["doubao"]["security"] == "仅目录隔离"
     for name in ("codex", "claude", "agy"):
         assert report[name]["available"]
         assert report[name]["security"] == "只读沙箱"
+
+
+@pytest.mark.parametrize("image", [True, False])
+def test_doctor_dual_cli(tmp_path, monkeypatch, image, isolated_home):
+    def probe(self, args, cancel):
+        return " ".join(cli.PRESETS[self.name]) + (" --image" if image else "")
+
+    monkeypatch.setattr(cli.CliSubprocessProvider, "probe", probe)
+    monkeypatch.setattr(p, "_ollama", lambda url: {"models": ["nomic-embed-text"]})
+    values = p.doctor(data=tmp_path)["recommendation"]["values"]
+    assert not (tmp_path / "config.toml").exists()
+    saved = p.save(tmp_path, values)
+    assert not saved["has_api_key"] and not saved["vision"]
+    assert saved["core_model"] and saved["core_effort"] == "high"
+    assert p.route_for(saved, "explain") == ("codex", saved["core_model"])
+    assert p.route_for(saved, "vision_solve") == ("codex" if image else "offline", saved["core_model"] if image else "")
+    assert p.route_for(saved, "index") == p.route_for(saved, "mock_grade_aux") == ("agy", "")
+
+
+def test_agy_stream_transport(monkeypatch):
+    prompt = '一行\n{"event":"user"}'
+
+    def fake(args, stdin, cwd, env, timeout, cancel, **kwargs):
+        assert args[-2:] == ["--print", ""]
+        assert args.count("stream-json") == 2
+        assert prompt not in args and stdin.count(b"\n") == 1
+        assert json.loads(stdin) == {"event": "user", "message": {"content": prompt}}
+        return (
+            '{"event":"init","conversation_id":"private"}\n'
+            '{"event":"result","result":{"status":"SUCCESS","response":"OK"}}\n'
+        )
+
+    monkeypatch.setattr(cli, "executable", lambda name: [name])
+    monkeypatch.setattr(cli, "invoke", fake)
+    backend = cli.CliSubprocessProvider("agy", {}, "", 10)
+    assert backend.complete(prompt, threading.Event()) == "OK"
+    for raw in ["", "secret", '{"event":"result","result":{"status":"ERROR"}}']:
+        with pytest.raises(cli.Failed, match="Invalid CLI response"):
+            cli._agy_response(raw)

@@ -1,5 +1,6 @@
 import { clsx, type ClassValue } from 'clsx';
 import { twMerge } from 'tailwind-merge';
+import { COVER_ASSETS, getHeroAssetForTheme } from './assets';
 import type { CourseInfo, ThemeName } from './types';
 
 export function cn(...inputs: ClassValue[]) {
@@ -13,20 +14,38 @@ export function isDarkTheme(theme: ThemeName): boolean {
 }
 
 export function getHeroAsset(theme: ThemeName): string {
-  return isDarkTheme(theme) ? '/assets/hero-dark.webp' : '/assets/hero-light.webp';
+  return getHeroAssetForTheme(theme);
 }
 
-export function getCourseCover(course?: Pick<CourseInfo, 'name' | 'template'> | null, sprint = false): string {
-  if (sprint) return '/assets/cover-sprint.webp';
-  if (!course) return '/assets/cover-stem.webp';
+export function getCourseCover(
+  course?: Pick<CourseInfo, 'name' | 'template'> | null,
+  sprint = false,
+): string {
+  if (sprint) return COVER_ASSETS.sprint;
+  if (!course) return COVER_ASSETS.stem;
   const name = course.name.toLowerCase();
-  if (/(cs|code|algo|os|net|computer|算法|计组|操作系统|网络|程序|数据)/.test(name)) {
-    return '/assets/cover-cs.webp';
+  if (
+    course.template === 'cybersec_ops' ||
+    /(sentinel|cyber|sec|ctf|pentest|forensic|crypto|网安|安全|渗透|密码|取证|攻防)/.test(name)
+  ) {
+    return COVER_ASSETS.cybersec;
   }
-  if (course.template === 'domain_anchor' || /(harbor|law|hist|rule|法|史|政|文|管理|规)/.test(name)) {
-    return '/assets/cover-humanities.webp';
+  if (/(med|bio|chem|anat|pharma|医|生|药|解剖|病理|基因|化学)/.test(name)) {
+    return COVER_ASSETS.medBio;
   }
-  return '/assets/cover-stem.webp';
+  if (/(harbor|law|econ|fin|acct|bus|policy|法|律|经济|金融|会计|商|政)/.test(name)) {
+    return COVER_ASSETS.lawEcon;
+  }
+  if (/(cs|code|algo|os|net|computer|db|compiler|算法|计组|操作系统|网络|程序|数据|编译)/.test(name)) {
+    return COVER_ASSETS.cs;
+  }
+  if (/(atlas|orbit|math|phys|calc|alg|mech|elec|stat|prob|数学|高数|线代|概率|微积分|物理|力学|电磁)/.test(name)) {
+    return COVER_ASSETS.mathPhys;
+  }
+  if (course.template === 'domain_anchor' || /(hist|lit|phil|rule|mgmt|史|文|哲|管|规)/.test(name)) {
+    return COVER_ASSETS.humanities;
+  }
+  return COVER_ASSETS.stem;
 }
 
 export function getLocalTimezone(): string {

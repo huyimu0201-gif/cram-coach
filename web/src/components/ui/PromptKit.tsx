@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, FileText } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -17,18 +17,24 @@ export function TextShimmer({
   spread?: number;
   children: React.ReactNode;
 }) {
+  const ref = useRef<HTMLElement>(null);
   const dynamicSpread = Math.min(Math.max(spread, 6), 45);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.setProperty('--shimmer-spread', `${dynamicSpread}%`);
+    el.style.setProperty('--shimmer-dur', `${duration}s`);
+  }, [dynamicSpread, duration]);
+
   const Component = as;
   return (
     <Component
+      ref={ref as React.Ref<HTMLSpanElement & HTMLDivElement & HTMLParagraphElement>}
       className={cn(
-        'bg-clip-text font-medium text-transparent animate-shimmer',
+        'cc-text-shimmer bg-clip-text font-medium text-transparent animate-shimmer',
         className,
       )}
-      style={{
-        backgroundImage: `linear-gradient(to right, var(--mute) ${50 - dynamicSpread}%, var(--ink) 50%, var(--mute) ${50 + dynamicSpread}%)`,
-        animationDuration: `${duration}s`,
-      }}
     >
       {children}
     </Component>

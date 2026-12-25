@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useState } from 'react';
+import React, { useEffect, useId, useRef } from 'react';
 import { useReducedMotion } from 'motion/react';
 import { cn } from '@/lib/utils';
 
@@ -21,7 +21,7 @@ function roundedRectSDF(x: number, y: number, w: number, h: number, r: number): 
   return Math.min(Math.max(qx, qy), 0) + Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) - r;
 }
 
-function createLiquidGlassBlobUrl(width: number, height: number): Promise<string | null> {
+function createLiquidGlassMap(width: number, height: number): Promise<Blob | null> {
   return new Promise((resolve) => {
     const canvas = document.createElement('canvas');
     canvas.width = width;
@@ -70,15 +70,13 @@ function createLiquidGlassBlobUrl(width: number, height: number): Promise<string
     }
 
     ctx.putImageData(img, 0, 0);
-    canvas.toBlob((blob) => {
-      if (!blob) {
-        resolve(null);
-        return;
-      }
-      resolve(URL.createObjectURL(blob));
-    }, 'image/png');
+    canvas.toBlob(resolve, 'image/png');
   });
 }
+
+// All instances use the same dimensions and SDF. Cache the encoded pixels,
+// including the in-flight conversion, while keeping URL lifetimes per mount.
+let displacementMap: Promise<Blob | null> | undefined;
 
 export function LiquidGlassRim({
   className,
@@ -89,33 +87,35 @@ export function LiquidGlassRim({
 }) {
   const filterId = useId().replace(/:/g, '');
   const reduced = useReducedMotion();
-  const [mapUrl, setMapUrl] = useState<string | null>(null);
+  const image = useRef<SVGFEImageElement>(null);
 
   useEffect(() => {
-    if (reduced) return;
+    const target = image.current;
+    if (reduced || !target) return;
     let alive = true;
     let createdUrl: string | null = null;
-    createLiquidGlassBlobUrl(120, 44).then((url) => {
-      if (!alive) {
-        if (url) URL.revokeObjectURL(url);
-        return;
-      }
-      createdUrl = url;
-      setMapUrl(url);
+    displacementMap ??= createLiquidGlassMap(120, 44);
+    displacementMap.then((blob) => {
+      if (!alive || !blob) return;
+      createdUrl = URL.createObjectURL(blob);
+      target.setAttribute('href', createdUrl);
     });
     return () => {
       alive = false;
-      if (createdUrl) URL.revokeObjectURL(createdUrl);
+      if (createdUrl) {
+        target.removeAttribute('href');
+        URL.revokeObjectURL(createdUrl);
+      }
     };
   }, [reduced]);
 
   return (
-    <div className={cn('relative', className)}>
-      {mapUrl && !reduced ? (
+    <div className={cn('cc-liquid-glass relative', className)}>
+      {!reduced ? (
         <svg className="pointer-events-none absolute size-0 overflow-hidden" aria-hidden="true">
           <defs>
             <filter id={`lg-${filterId}`} x="-5%" y="-5%" width="110%" height="110%">
-              <feImage href={mapUrl} result="dispMap" preserveAspectRatio="none" />
+              <feImage ref={image} result="dispMap" preserveAspectRatio="none" />
               <feDisplacementMap
                 in="SourceGraphic"
                 in2="dispMap"

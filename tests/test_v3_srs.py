@@ -137,7 +137,10 @@ def test_confidence_edit_replays_single_attempt(run, tmp_path):
             3,
             "count again",
         )
-        assert db.execute("SELECT reps FROM srs_cards").fetchone()[0] == 1
+        assert (
+            db.execute("SELECT reps FROM srs_cards WHERE course='Orbit'").fetchone()[0]
+            == 1
+        )
 
 
 def test_generated_cards_respect_chapter_budget_and_keep_ids(tmp_path):

@@ -18,8 +18,17 @@ import {
   Star,
 } from 'lucide-react';
 import { apiPost } from '@/lib/api';
+import { warmOverlay } from '@/lib/overlayModules';
+import { useWorkspace } from '@/lib/workspaceStore';
 import type { GraphNodeData, GraphResponse, Lang } from '@/lib/types';
 import { cn } from '@/lib/utils';
+import { StrictMermaidDiagram } from '@/components/ui/StrictMermaidDiagram';
+import {
+  AnimatedCircularProgressBar,
+  AnimatedGroup,
+  BlurFade,
+  DirectionAwareTabs,
+} from '@/components/ui/MagicPrimitives';
 import { toast } from '@/components/ui/sonner';
 
 const STATUS_STYLE: Record<
@@ -78,7 +87,7 @@ function ConceptNodeCard({ data }: NodeProps<ConceptFlowNode>) {
         </span>
         <span className="inline-flex items-center gap-1">
           {item.fsrs_due_count > 0 ? (
-            <span className="rounded-full bg-[var(--warn)] px-1.5 py-0.5 font-mono text-[10px] font-bold text-white">
+            <span className="cc-badge-warn rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold">
               FSRS {item.fsrs_due_count}
             </span>
           ) : null}
@@ -88,7 +97,12 @@ function ConceptNodeCard({ data }: NodeProps<ConceptFlowNode>) {
           </span>
         </span>
       </div>
-      <div className="mt-1.5 truncate text-xs font-bold text-[var(--ink)]">{item.title}</div>
+      <div className="mt-1.5 flex items-center gap-1">
+        <span className="truncate text-xs font-bold text-[var(--ink)]">{item.title}</span>
+        {item.evergreen ? (
+          <Star className="size-3 shrink-0 fill-current text-[var(--warn)]" aria-label="Evergreen" />
+        ) : null}
+      </div>
       <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--mute)]">
         <span className="truncate max-w-[120px]">{item.chapter}</span>
         <span className="font-mono">
@@ -112,7 +126,6 @@ interface MindmapTree {
 }
 
 function unescapeMarkmapText(raw: string): string {
-  // Safely unescape backslash-escaped punctuation from server markmap_md as plain text (never HTML).
   return raw.replace(/\\([\\`*_{}[\]()#+\-.!~|=<>])/g, '$1');
 }
 
@@ -142,22 +155,30 @@ function parseMarkmapMd(md: string): MindmapTree {
 
 export function GraphView({
   course,
-  onSelectConceptForTutor,
+  dataVersion = 0,
+  onSelectConceptForTutor: _onSelectConceptForTutor,
   lang,
 }: {
   course: string;
+  dataVersion?: number;
   onSelectConceptForTutor: (conceptId: number) => void;
   lang: Lang;
 }) {
+  const ui = useWorkspace();
   const [graph, setGraph] = useState<GraphResponse | null>(null);
   const [loading, setLoading] = useState(false);
-  const [tab, setTab] = useState<'dag' | 'mindmap'>('dag');
+  const [tab, setTab] = useState<'dag' | 'mermaid' | 'mindmap'>('dag');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+
+  const openNodeDigest = (conceptId: number) => {
+    warmOverlay('nodeDigest');
+    ui.nodeDigestTarget.set({ course, conceptId });
+  };
 
   const loadGraph = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await apiPost<GraphResponse>('graph', { course });
+      const res = await apiPost<GraphResponse>('graph', { course }, setGraph);
       setGraph(res);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -166,11 +187,11 @@ export function GraphView({
     }
   }, [course]);
 
+  // P1-04: Refresh graph automatically whenever dataVersion bumps after ingest/sync/index/paper_split/concept_edit
   useEffect(() => {
     loadGraph();
-  }, [loadGraph]);
+  }, [loadGraph, dataVersion]);
 
-  // Topological layered layout for React Flow
   const { flowNodes, flowEdges } = useMemo(() => {
     if (!graph) return { flowNodes: [] as ConceptFlowNode[], flowEdges: [] as Edge[] };
     const inDeg = new Map<number, number>();
@@ -228,7 +249,7 @@ export function GraphView({
       source: String(e.source),
       target: String(e.target),
       animated: true,
-      style: { stroke: 'var(--accent)', strokeWidth: 2 },
+      className: 'cc-flow-edge',
     }));
 
     return { flowNodes: nodes, flowEdges: edges };
@@ -241,59 +262,79 @@ export function GraphView({
     return match ? match.id : null;
   };
 
-  return (
-    <div className="mx-auto max-w-[1380px] px-3 pb-10 pt-20 max-lg:pt-28 sm:px-6 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div
-          role="tablist"
-          className="inline-flex items-center rounded-2xl border border-[var(--line)] bg-[var(--side)]/70 p-1"
-        >
-          <button
-            type="button"
-            role="tab"
-            data-testid="graph-tab-dag"
-            aria-selected={tab === 'dag'}
-            onClick={() => setTab('dag')}
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs sm:text-sm font-medium cursor-pointer transition-colors',
-              tab === 'dag'
-                ? 'bg-[var(--card)] text-[var(--accent)] font-semibold shadow-xs'
-                : 'text-[var(--mute)] hover:text-[var(--ink)]',
-            )}
-          >
-            <Network className="size-3.5" />
-            <span>{lang === 'zh' ? '先修依赖图' : 'Prerequisite Graph'}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            data-testid="graph-tab-mindmap"
-            aria-selected={tab === 'mindmap'}
-            onClick={() => setTab('mindmap')}
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs sm:text-sm font-medium cursor-pointer transition-colors',
-              tab === 'mindmap'
-                ? 'bg-[var(--card)] text-[var(--accent)] font-semibold shadow-xs'
-                : 'text-[var(--mute)] hover:text-[var(--ink)]',
-            )}
-          >
-            <GitBranch className="size-3.5" />
-            <span>{lang === 'zh' ? '章节思维导图' : 'Chapter Mindmap'}</span>
-          </button>
-        </div>
+  const graphStats = useMemo(() => {
+    const nodes = graph?.nodes ?? [];
+    const total = nodes.length;
+    const mastered = nodes.filter((n) => n.status === 'mastered').length;
+    const weak = nodes.filter((n) => n.status === 'weak').length;
+    const due = nodes.reduce((sum, n) => sum + (n.fsrs_due_count ?? 0), 0);
+    return { total, mastered, weak, due };
+  }, [graph]);
 
-        {/* Status Legend */}
-        <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--mute)]">
-          {(Object.keys(STATUS_STYLE) as Array<GraphNodeData['status']>).map((k) => (
-            <span
-              key={k}
-              className={cn('inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium', STATUS_STYLE[k].badge)}
-            >
-              {lang === 'zh' ? STATUS_STYLE[k].zh : STATUS_STYLE[k].en}
-            </span>
-          ))}
+  return (
+    <div className="mx-auto max-w-[1380px] overflow-x-clip px-3 pb-10 pt-20 max-xl:pt-28 sm:px-6 space-y-4">
+      <BlurFade className="flex flex-wrap items-center justify-between gap-3">
+        <DirectionAwareTabs
+          layoutGroupId="graph-view-tabs"
+          value={tab}
+          onValueChange={setTab}
+          tabs={[
+            {
+              id: 'dag',
+              label: lang === 'zh' ? '先修依赖图' : 'Prerequisite Graph',
+              icon: <Network className="size-3.5" />,
+              testId: 'graph-tab-dag',
+            },
+            {
+              id: 'mermaid',
+              label: lang === 'zh' ? '严格 Mermaid' : 'Strict Mermaid',
+              icon: <GitBranch className="size-3.5" />,
+              testId: 'graph-tab-mermaid',
+            },
+            {
+              id: 'mindmap',
+              label: lang === 'zh' ? '章节思维导图' : 'Mindmap',
+              icon: <GitBranch className="size-3.5" />,
+              testId: 'graph-tab-mindmap',
+            },
+          ]}
+        />
+
+        <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[var(--mute)]">
+          {graphStats.total > 0 ? (
+            <div className="flex items-center gap-2 rounded-2xl border border-[var(--line)] bg-[var(--card)]/85 px-2.5 py-1">
+              <AnimatedCircularProgressBar
+                value={graphStats.mastered}
+                max={graphStats.total}
+                size="sm"
+                tone={graphStats.weak > 0 ? 'warn' : 'good'}
+              />
+              <div className="leading-tight">
+                <div className="font-semibold text-[var(--ink)]">
+                  {lang === 'zh'
+                    ? `已掌握 ${graphStats.mastered}/${graphStats.total}`
+                    : `${graphStats.mastered}/${graphStats.total} mastered`}
+                </div>
+                <div className="text-[10px] text-[var(--mute)]">
+                  {lang === 'zh'
+                    ? `薄弱 ${graphStats.weak} · 待审 ${graphStats.due}`
+                    : `Weak ${graphStats.weak} · Due ${graphStats.due}`}
+                </div>
+              </div>
+            </div>
+          ) : null}
+          <div className="flex flex-wrap items-center gap-1.5">
+            {(Object.keys(STATUS_STYLE) as Array<GraphNodeData['status']>).map((k) => (
+              <span
+                key={k}
+                className={cn('inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium', STATUS_STYLE[k].badge)}
+              >
+                {lang === 'zh' ? STATUS_STYLE[k].zh : STATUS_STYLE[k].en}
+              </span>
+            ))}
+          </div>
         </div>
-      </div>
+      </BlurFade>
 
       {loading ? (
         <div className="surface-card flex h-[520px] items-center justify-center rounded-2xl text-[var(--mute)]">
@@ -313,41 +354,41 @@ export function GraphView({
             fitViewOptions={{ padding: 0.28 }}
             onNodeClick={(_, node) => {
               const id = Number(node.id);
-              if (!Number.isNaN(id)) onSelectConceptForTutor(id);
+              if (!Number.isNaN(id)) openNodeDigest(id);
             }}
+            onNodeMouseEnter={() => warmOverlay('nodeDigest')}
             proOptions={{ hideAttribution: true }}
           >
             <Background gap={22} size={1} color="var(--line)" />
             <Controls showInteractive={false} />
           </ReactFlow>
         </div>
+      ) : tab === 'mermaid' ? (
+        <div className="surface-card min-h-[520px] rounded-2xl p-5">
+          <StrictMermaidDiagram
+            source={graph?.mermaid ?? ''}
+            onNodeClick={openNodeDigest}
+            lang={lang}
+          />
+        </div>
       ) : (
-        /* Interactive Collapsible Mindmap built from markmap_md (Zero innerHTML, strict CSP safe) */
-        <div
-          data-testid="graph-mindmap-canvas"
+        <BlurFade
           className="surface-card min-h-[520px] rounded-2xl p-6 overflow-x-auto"
         >
-          <div className="flex flex-col lg:flex-row lg:items-center gap-8 min-w-[300px]">
-            {/* Root Course Node */}
+          <div data-testid="graph-mindmap-canvas" className="flex flex-col lg:flex-row lg:items-center gap-8 min-w-[300px]">
             <div className="shrink-0 rounded-2xl border-2 border-[var(--accent)] bg-[var(--tint)] px-5 py-3 text-base font-bold text-[var(--accent)] shadow-xs w-fit">
               {mindmapTree.root}
             </div>
 
-            {/* Chapter Branches */}
-            <div className="flex-1 space-y-5 border-l-2 border-[var(--line-strong)] pl-6">
+            <AnimatedGroup preset="blur-slide" className="flex-1 space-y-5 border-l-2 border-[var(--line-strong)] pl-6">
               {mindmapTree.chapters.map((ch) => {
                 const isCollapsed = Boolean(collapsed[ch.title]);
                 return (
                   <div key={ch.title} className="relative space-y-2.5">
-                    <div
-                      className="absolute -left-6 top-4 h-0.5 w-6 bg-[var(--line-strong)]"
-                      aria-hidden="true"
-                    />
+                    <div className="absolute -left-6 top-4 h-0.5 w-6 bg-[var(--line-strong)]" aria-hidden="true" />
                     <button
                       type="button"
-                      onClick={() =>
-                        setCollapsed((prev) => ({ ...prev, [ch.title]: !prev[ch.title] }))
-                      }
+                      onClick={() => setCollapsed((prev) => ({ ...prev, [ch.title]: !prev[ch.title] }))}
                       className="inline-flex items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3.5 py-2 text-sm font-semibold text-[var(--ink)] hover:border-[var(--accent)] cursor-pointer"
                     >
                       {isCollapsed ? (
@@ -372,8 +413,9 @@ export function GraphView({
                               key={`${ch.title}-${idx}`}
                               type="button"
                               disabled={cid === null}
+                              onMouseEnter={() => warmOverlay('nodeDigest')}
                               onClick={() => {
-                                if (cid !== null) onSelectConceptForTutor(cid);
+                                if (cid !== null) openNodeDigest(cid);
                               }}
                               className={cn(
                                 'inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-all cursor-pointer hover:scale-[1.02] disabled:cursor-default',
@@ -383,7 +425,7 @@ export function GraphView({
                             >
                               <span className="text-[var(--ink)]">{title}</span>
                               {nodeInfo?.fsrs_due_count ? (
-                                <span className="rounded-full bg-[var(--warn)] px-1.5 py-0.2 font-mono text-[10px] text-white">
+                                <span className="cc-badge-warn rounded-full px-1.5 py-0.2 font-mono text-[10px]">
                                   {nodeInfo.fsrs_due_count}
                                 </span>
                               ) : null}
@@ -395,9 +437,9 @@ export function GraphView({
                   </div>
                 );
               })}
-            </div>
+            </AnimatedGroup>
           </div>
-        </div>
+        </BlurFade>
       )}
     </div>
   );

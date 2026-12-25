@@ -3,7 +3,7 @@
 import json
 from datetime import date
 from contextlib import closing
-from . import outline, providers
+from . import mastery, drill_filters, media, memory, outline, providers, retrieval
 from .db import connect
 from .engine import study, required, GENERATED
 
@@ -30,17 +30,21 @@ def topic(db, course, cid, active=True):
     return {**row, "prereqs": json.loads(row["prereqs"])}
 
 
-def questions(db, course, cid):
+def questions(db, course, cid, only_mistakes=False, cram=False):
+    where, params = drill_filters.questions(course, only_mistakes, None)
+    if mastery.outstanding(db, course, cram):
+        where += " AND ft.tier IS NOT 'T2'"
     return [
         dict(r)
         for r in db.execute(
-            """
-        SELECT q.id,q.stem,q.label FROM questions q JOIN concept_pages m ON m.page_id=q.page_id
+            f"""
+        SELECT q.id,q.stem,q.label FROM active_questions q JOIN pages p ON p.id=q.page_id {mastery.JOIN} JOIN concept_pages m ON m.page_id=q.page_id
         LEFT JOIN attempts a ON a.id=(SELECT max(id) FROM attempts WHERE course=q.course AND qid=q.id)
         WHERE m.concept_id=? AND q.course=? AND q.parent IS NULL AND (q.concept_id IS NULL OR q.concept_id=?)
-        ORDER BY (q.label='') DESC,(a.id IS NULL) DESC, (a.uncertain OR a.score<100) DESC,
+        {where}
+        ORDER BY {mastery.priority(cram)}, (q.label='') DESC,(a.id IS NULL) DESC, (a.uncertain OR a.score<100) DESC,
           a.id,q.frequency DESC,q.id LIMIT 3""",
-            (cid, course, cid),
+            (cid, course, cid, *params),
         )
     ]
 
@@ -53,8 +57,10 @@ def detail(db, data, node, selected=None):
         for r in db.execute(
             """SELECT p.id,p.filename,p.num,coalesce(p.body,'') body,p.title,p.anchor
         FROM pages p JOIN concept_pages m ON p.id=m.page_id WHERE m.concept_id=? AND p.course=?
+        AND NOT EXISTS (SELECT 1 FROM paper_sealed x WHERE x.page_id=p.id AND x.hidden)
+        AND (?=0 OR NOT EXISTS (SELECT 1 FROM retired_files r WHERE r.id=p.file_id))
         ORDER BY m.position""",
-            (cid, node["course"]),
+            (cid, node["course"], node["active"]),
         )
     ]
     if selected is not None:
@@ -66,6 +72,7 @@ def detail(db, data, node, selected=None):
         pages.sort(key=lambda p: p["id"] not in priority)
     truncated = False
     for p in pages:
+        p["media"] = media.for_page(db, node["course"], p["id"])
         p["partial"] = len(p["body"]) > budget
         truncated |= p["partial"]
         p["body"] = p["body"][:budget]
@@ -124,11 +131,17 @@ def dispatch(db, data, course, action, args):
     if action == "practice":
         if db.execute(
             """SELECT 1 FROM tutor_sessions WHERE course=? AND concept_id=?
-               AND mode='interactive' GROUP BY concept_id HAVING sum(status='completed')=0""",
+               AND mode='interactive' AND (SELECT coach_mode FROM courses WHERE name=tutor_sessions.course)='strict'
+               GROUP BY concept_id HAVING sum(status='completed')=0""",
             (course, cid),
         ).fetchone():
             raise ValueError("Complete the explanation check first")
-        items = questions(db, course, cid)
+        mistakes, stars = drill_filters.parse(args)
+        if stars and node["stars"] < stars:
+            raise LookupError("No matching concept")
+        items = questions(
+            db, course, cid, mistakes, mastery.flag(args, "cram_24h_mode")
+        )
         if not items:
             raise LookupError("No questions")
         return study(
@@ -186,30 +199,35 @@ def prepare(db, data, course, task, args):
     ).fetchone()
     if not settings:
         raise LookupError("Unknown course")
-    if task == "merge":
-        pages = outline.summaries(db, course)
-        if not pages:
-            raise LookupError("Empty course")
-        return dict(pages=pages)
     node = topic(db, course, args["id"])
-    section = detail(db, data, node, args.get("pages"))
+    pages, _ = retrieval.recall(
+        db,
+        course,
+        args.get("message", node["title"]),
+        cid=node["id"],
+        linked_only=task == "generate",
+        selected=args.get("pages"),
+        budget=providers.settings(data)["context_limit"],
+    )
     days = (
         (date.fromisoformat(settings["exam"]) - date.today()).days
         if settings["exam"]
         else None
     )
     material = dict(
+        concept_id=node["id"],
         topic=node["title"],
         chapter=node["chapter"],
         assessment=node["assessment"],
         days=days,
         template=settings["template"],
-        pages=[p for p in section["pages"] if p["body"]],
+        pages=pages,
+        memory=memory.context(db, course),
     )
     if not material["pages"]:
         raise LookupError("No text")
     if task in ("rethink", "followup"):
-        material.update(conversation(section))
+        material.update(conversation(detail(db, data, node)))
     if task == "followup":
         material["message"] = required(args.get("message"))
     return material
@@ -219,13 +237,10 @@ def apply(db, data, course, task, args, material, text):
     from .cards import parse_json, validate_card, validate_questions
 
     pages = material["pages"]
-    if task == "merge":
-        return outline.replace(
-            db, course, parse_json(text)["concepts"], {p["id"] for p in pages}
-        )
     node = topic(db, course, args["id"])
     cid = node["id"]
     if task == "followup":
+        db.execute("UPDATE concept_notes SET digest='' WHERE concept_id=?", (cid,))
         db.executemany(
             "INSERT INTO concept_messages(concept_id,role,content) VALUES(?,?,?)",
             [(cid, "user", material["message"]), (cid, "assistant", text)],
@@ -261,6 +276,11 @@ def apply(db, data, course, task, args, material, text):
 
 def request(data, course, task, cancel, on_delta=None, **args):
     from .cards import INSTRUCTIONS
+
+    if task == "merge":
+        from .indexing import merge
+
+        return merge(data, course, cancel, args)
 
     with closing(connect(data)) as db:
         material = prepare(db, data, course, task, args)

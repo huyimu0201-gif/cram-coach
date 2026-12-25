@@ -14,4 +14,17 @@ build/
 *.log
 *.pyc
 web/node_modules/
+mascot-refs/
+mascot-refes/
 PROMPT_V3_*.md
+# Local development notes, acceptance artifacts and Windows shell cache
+/Microsoft/
+/QA_*_REPORT.md
+/QA_V5_VISUAL_AUDIT.md
+/API_V3_CONTRACT.md
+/API_V4_CONTRACT.md
+/AGENT_GUIDE.md
+/VERIFICATION.md
+/DECISIONS.md
+/DESIGN.md
+/verify_v5.py

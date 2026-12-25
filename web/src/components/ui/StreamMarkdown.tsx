@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef } from 'react';
-import katex from 'katex';
+import { ensureMathStyles } from '@/lib/mathStyles';
+import { createBlockStream, createRenderCache } from '@/lib/renderCache';
+import { highlightCode, type CodeLine } from '@/lib/codeHighlight';
 import remend from '@/lib/remend';
 import type { Lang, PageRecord } from '@/lib/types';
 import { cn } from '@/lib/utils';
@@ -17,36 +19,44 @@ const ITEM_RE = /^(\s*)([-+*]|\d{1,9}[.)])\s+(.+)$/;
 const QUOTE_RE = /^ {0,3}>\s?/;
 const DELIM_RE = /^:?-{3,}:?$/;
 
-function MathFormula({ tex, displayMode }: { tex: string; displayMode: boolean }) {
+const formulas = createRenderCache<HTMLSpanElement>(96, 16000);
+const markdown = createRenderCache<React.ReactNode[]>(160);
+const code = createRenderCache<CodeLine[]>(64, 80000);
+
+const MathFormula = React.memo(function MathFormula({ tex, displayMode }: { tex: string; displayMode: boolean }) {
   const ref = useRef<HTMLSpanElement>(null);
 
   useEffect(() => {
     const node = ref.current;
     if (!node) return;
-    try {
-      katex.render(tex, node, {
-        displayMode,
-        trust: false,
-        throwOnError: true,
-        strict: 'ignore',
-        maxExpand: 500,
-        maxSize: 20,
-        macros: {},
+    let cancelled = false;
+    node.textContent = displayMode ? `$$${tex}$$` : `$${tex}$`;
+    void Promise.all([import('katex'), ensureMathStyles()]).then(([{ default: katex }]) => {
+      if (cancelled) return;
+      const template = formulas.read(`${Number(displayMode)}:${tex}`, () => {
+        const span = document.createElement('span');
+        // Keep KaTeX's CSSOM-based HTML renderer and untrusted TeX settings.
+        katex.render(tex, span, {
+          displayMode, output: 'html', trust: false, throwOnError: true,
+          strict: 'ignore', maxExpand: 500, maxSize: 20, macros: {},
+        });
+        return span;
       });
-    } catch {
-      node.textContent = displayMode ? `$$${tex}$$` : `$${tex}$`;
-    }
+      node.replaceChildren(...Array.from(template.childNodes, child => child.cloneNode(true)));
+    }).catch(() => { /* Keep literal TeX if the asset or formula fails. */ });
+    return () => { cancelled = true; };
   }, [tex, displayMode]);
 
   return (
     <span
       ref={ref}
+      aria-label={tex}
       className={displayMode ? 'block my-2 overflow-x-auto' : 'inline-block align-baseline'}
     />
   );
-}
+});
 
-function CodeBlock({
+const CodeBlock = React.memo(function CodeBlock({
   language,
   source,
   lang,
@@ -57,6 +67,7 @@ function CodeBlock({
 }) {
   const [copied, setCopied] = React.useState(false);
 
+  const lines = useMemo(() => code.read(`${language}\n${source}`, () => highlightCode(source, language)), [source, language]);
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(source);
@@ -82,11 +93,18 @@ function CodeBlock({
         </button>
       </div>
       <pre className="!m-0 !border-0 !rounded-none !bg-transparent px-3.5 py-3 text-[13px] leading-relaxed overflow-x-auto">
-        <code>{source}</code>
+        <code>{lines.map(({ lineNumber, tokens, suspicious }, index) => (
+          <React.Fragment key={lineNumber}>
+            {index > 0 ? '\n' : null}
+            <span data-line={lineNumber} data-suspicious={suspicious || undefined}>
+              {tokens.map((token, i) => <span key={i} data-token={token.kind}>{token.text}</span>)}
+            </span>
+          </React.Fragment>
+        ))}</code>
       </pre>
     </div>
   );
-}
+});
 
 function splitCells(line: string): string[] {
   const row = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '');
@@ -116,13 +134,27 @@ export interface StreamMarkdownProps {
   className?: string;
 }
 
-export function StreamMarkdown({
+const noPages: PageRecord[] = [];
+export const StreamMarkdown = React.memo(function StreamMarkdown({
+  content, streaming = false, pages = noPages, onOpenPage, lang = 'zh', className,
+}: StreamMarkdownProps) {
+  const [split] = React.useState(() => createBlockStream());
+  const { completed, tail } = useMemo(() => split(String(content ?? '').replace(/\r\n?/g, '\n')), [split, content]);
+  const props = { pages, onOpenPage, lang };
+  return (
+    <div className={cn('cc-md', className)}>
+      {completed.map((block, index) => <MarkdownBlock key={index} {...props} content={block} />)}
+      {tail && <MarkdownBlock key="tail" {...props} content={tail} streaming={streaming} />}
+    </div>
+  );
+});
+
+const MarkdownBlock = React.memo(function MarkdownBlock({
   content,
   streaming = false,
-  pages = [],
+  pages = noPages,
   onOpenPage,
   lang = 'zh',
-  className,
 }: StreamMarkdownProps) {
   // Apply Streamdown's remend heuristic when streaming to eliminate flicker on unclosed bold/code/math.
   const prepared = useMemo(() => {
@@ -268,7 +300,7 @@ export function StreamMarkdown({
     );
   };
 
-  const blocks = useMemo(() => {
+  const parse = () => {
     const lines = prepared.split('\n');
     const out: React.ReactNode[] = [];
     let i = 0;
@@ -409,7 +441,11 @@ export function StreamMarkdown({
       }
     }
     return out;
-  }, [prepared, sourceMap, lang]);
-
-  return <div className={cn('cc-md', className)}>{blocks}</div>;
-}
+  };
+  const blocks = useMemo(() => {
+    // Never retain callbacks or cross-course citation bindings in the global LRU.
+    if (streaming || / p\.\d+\)/.test(prepared)) return parse();
+    return markdown.read(`${lang}:${prepared}`, parse);
+  }, [prepared, streaming, sourceMap, lang, onOpenPage]);
+  return <>{blocks}</>;
+});

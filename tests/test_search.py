@@ -16,11 +16,13 @@ def test_search(tmp_path):
         assert search(db, "C", word)[0]["id"] == 2
     assert not search(db, "D", "星球ABC")
     assert not search(db, "C", '" xyz')
-    with pytest.raises(ValueError):
+    with pytest.raises(LookupError):
         page(db, "D", 1)
     (tmp_path / "notes.md").touch()
     assert preview(db, tmp_path, "C", 1) is None
     pic = tmp_path / "notes.p1.png"
-    pic.write_bytes(b"\x89PNG\r\n\x1a\n")
+    from PIL import Image
+
+    Image.new("RGB", (2, 2)).save(pic)
     assert preview(db, tmp_path, "C", 1)[0] == "image/png"
     assert page(db, "C", 1)["ocr"] == 1

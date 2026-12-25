@@ -120,6 +120,7 @@ def test_serve_demo_preserves_existing_courses(tmp_path, run):
             "cram_coach.cli",
             "--json",
             "serve",
+            "--no-open",
             "--demo",
             "--port",
             "0",

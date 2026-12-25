@@ -1,6 +1,7 @@
-import { type CSSProperties, useEffect, useRef } from 'react';
+import { useEffect, useRef } from 'react';
 import { useReducedMotion } from 'motion/react';
 import { cn } from '@/lib/utils';
+import { createFrameTask, gateCssMotion } from '@/lib/frameClock';
 
 // Ported from smoothui (MIT) ai-orb-face — styles placed in static themes.css for strict CSP.
 
@@ -27,88 +28,38 @@ function usePointerGaze(
   useEffect(() => {
     const element = root.current;
     if (!(active && element)) return;
-    const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
     const finePointer = matchMedia('(hover: hover) and (pointer: fine)');
     const controller = new AbortController();
     const options = { passive: true, signal: controller.signal };
-    let frame = 0;
-    let last = 0;
+    const eyes = element.querySelector<SVGGElement>('.sui-agent-orb-face-gaze');
+    if (!eyes) return;
     let x = 0;
     let y = 0;
-    let targetX = 0;
-    let targetY = 0;
-    let cursor: { x: number; y: number } | null = null;
-
-    const write = () => {
-      element.style.setProperty('--gaze-x', `${x.toFixed(2)}%`);
-      element.style.setProperty('--gaze-y', `${y.toFixed(2)}%`);
-    };
-
-    const reset = () => {
-      cancelAnimationFrame(frame);
-      frame = 0;
-      last = 0;
-      x = 0;
-      y = 0;
-      targetX = 0;
-      targetY = 0;
-      element.style.removeProperty('--gaze-x');
-      element.style.removeProperty('--gaze-y');
-    };
-
-    const step = (time: number) => {
-      frame = 0;
-      const elapsed = Math.min(time - (last || time - 16), 46);
-      const weight = 1 - Math.exp(-elapsed / (cursor ? 57 : 112));
-      last = time;
-      x += (targetX - x) * weight;
-      y += (targetY - y) * weight;
-      if (Math.abs(x - targetX) + Math.abs(y - targetY) < 0.04) {
-        x = targetX;
-        y = targetY;
-        last = 0;
-      } else {
-        frame = requestAnimationFrame(step);
-      }
-      write();
-    };
-
-    const aim = () => {
-      if (reducedMotion.matches || !finePointer.matches || document.hidden) {
-        reset();
-        return;
-      }
-      const box = element.getBoundingClientRect();
-      const dx = cursor ? cursor.x - box.left - box.width / 2 : 0;
-      const dy = cursor ? cursor.y - box.top - box.height / 2 : 0;
-      const distance = Math.hypot(dx, dy, Math.max(39, box.width * 0.51));
-      targetX = (14 * strength * dx) / distance;
-      targetY = (10.2 * strength * dy) / distance;
-      if (!frame && Math.abs(x - targetX) + Math.abs(y - targetY) >= 0.04) {
-        frame = requestAnimationFrame(step);
-      }
-    };
-
-    const leave = () => {
-      cursor = null;
-      aim();
-    };
-
-    window.addEventListener(
-      'pointermove',
-      (event) => {
-        if (event.pointerType === 'mouse') {
-          cursor = { x: event.clientX, y: event.clientY };
-          aim();
-        }
-      },
-      options,
-    );
-    document.documentElement.addEventListener('pointerleave', leave, options);
-    window.addEventListener('blur', leave, options);
+    let box: DOMRect;
+    const reset = () => { eyes.style.transform = ''; };
+    const task = createFrameTask(element, () => {
+      const dx = x - box.left - box.width / 2;
+      const dy = y - box.top - box.height / 2;
+      const scale = strength / Math.hypot(dx, dy, Math.max(39, box.width * 0.51));
+      eyes.style.transform = `translate(${14 * dx * scale}%, ${10.2 * dy * scale}%)`;
+    }, {
+      measure: () => { box = element.getBoundingClientRect(); },
+      suspend: reset,
+    });
+    element.addEventListener('pointermove', (event) => {
+      if (event.pointerType !== 'mouse' || !finePointer.matches) return;
+      x = event.clientX;
+      y = event.clientY;
+      task.request();
+    }, options);
+    element.addEventListener('pointerleave', () => {
+      task.cancel();
+      reset();
+    }, options);
 
     return () => {
       controller.abort();
+      task.dispose();
       reset();
     };
   }, [active, root, strength]);
@@ -126,8 +77,17 @@ export function AIOrbFace({
   className?: string;
 }) {
   const root = useRef<HTMLSpanElement>(null);
+  const orbRef = useRef<HTMLSpanElement>(null);
   const reduce = Boolean(useReducedMotion());
   usePointerGaze(root, gaze && !reduce && FOLLOWS_POINTER.has(pose), pose === 'speaking' ? 0.68 : 1);
+
+  useEffect(() => {
+    if (root.current) return gateCssMotion(root.current);
+  }, []);
+
+  useEffect(() => {
+    orbRef.current?.style.setProperty('--sui-agent-orb-size', `${size}px`);
+  }, [size]);
 
   const [left, right, x, y, spacing] = EYES[pose];
   const motionMode = pose === 'thinking' || pose === 'speaking' ? pose : 'idle';
@@ -141,9 +101,9 @@ export function AIOrbFace({
     >
       <span className="sui-agent-orb-face-acting" data-pose={pose}>
         <span
+          ref={orbRef}
           className="sui-agent-orb"
           data-motion={motionMode}
-          style={{ '--sui-agent-orb-size': `${size}px` } as CSSProperties}
         >
           <span className="sui-agent-orb-body">
             <span className="sui-agent-orb-layer sui-agent-orb-layer-1" />

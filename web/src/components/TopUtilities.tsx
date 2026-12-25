@@ -1,16 +1,25 @@
+import { warmLensStudioAssets, warmOverlay } from '@/lib/overlayModules';
 import { useEffect, useRef, useState } from 'react';
 import {
+  Brain,
   FileText,
+  FolderSync,
   Palette,
-  Plus,
   Search,
   SlidersHorizontal,
+  Sparkles,
+  Volume2,
+  VolumeX,
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import type { Lang, SettingsConfig, ThemeName } from '@/lib/types';
 import { THEME_META } from '@/lib/i18n';
-import { cn } from '@/lib/utils';
+import { cn, isDarkTheme } from '@/lib/utils';
+import { getMotionTransition, usePrismPrefs } from '@/lib/prismMotion';
+import { useOverlayLayer } from '@/lib/overlayStack';
+import { playSound } from '@/lib/prismSound';
 import { HelpPopover } from '@/components/ui/HelpPopover';
+import { AnimatedThemeToggler } from '@/components/ui/MagicPrimitives';
 
 export interface TopUtilitiesProps {
   theme: ThemeName;
@@ -18,12 +27,23 @@ export interface TopUtilitiesProps {
   lang: Lang;
   onToggleLang: () => void;
   onOpenSearch: () => void;
+  onOpenLensStudio: () => void;
+  onOpenMemory: () => void;
   onOpenImport: () => void;
   onOpenCheatsheet: () => void;
   onOpenSettings: () => void;
+  onReplayOnboarding?: () => void;
   settings: SettingsConfig | null;
   showCourseTools: boolean;
+  courseLocked?: boolean;
 }
+
+const SWATCH_CLASSES: Record<ThemeName, [string, string, string]> = {
+  alabaster: ['cc-swatch-alabaster-0', 'cc-swatch-alabaster-1', 'cc-swatch-alabaster-2'],
+  obsidian: ['cc-swatch-obsidian-0', 'cc-swatch-obsidian-1', 'cc-swatch-obsidian-2'],
+  crystal: ['cc-swatch-crystal-0', 'cc-swatch-crystal-1', 'cc-swatch-crystal-2'],
+  warm: ['cc-swatch-warm-0', 'cc-swatch-warm-1', 'cc-swatch-warm-2'],
+};
 
 export function TopUtilities({
   theme,
@@ -31,14 +51,21 @@ export function TopUtilities({
   lang,
   onToggleLang,
   onOpenSearch,
+  onOpenLensStudio,
+  onOpenMemory,
   onOpenImport,
   onOpenCheatsheet,
   onOpenSettings,
+  onReplayOnboarding,
   settings,
   showCourseTools,
+  courseLocked = false,
 }: TopUtilitiesProps) {
   const [themeOpen, setThemeOpen] = useState(false);
+  const [prefs, setPrefs] = usePrismPrefs();
   const themeRef = useRef<HTMLDivElement>(null);
+
+  useOverlayLayer('theme-popover', 'popover', themeOpen, () => setThemeOpen(false));
 
   useEffect(() => {
     if (!themeOpen) return;
@@ -47,29 +74,25 @@ export function TopUtilities({
         setThemeOpen(false);
       }
     };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setThemeOpen(false);
-    };
     document.addEventListener('mousedown', onDown);
-    document.addEventListener('keydown', onKey);
     return () => {
       document.removeEventListener('mousedown', onDown);
-      document.removeEventListener('keydown', onKey);
     };
   }, [themeOpen]);
 
   const btnCls =
-    'inline-flex size-8 items-center justify-center rounded-full border border-[var(--line)]/80 bg-[var(--card)]/78 text-[var(--mute)] backdrop-blur-md hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors cursor-pointer';
+    'inline-flex size-7 items-center justify-center rounded-full border border-[var(--line)]/80 bg-[var(--card)]/90 text-[var(--mute)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors cursor-pointer';
 
   return (
     <div
-      className="fixed right-3 top-3.5 z-[60] flex items-center gap-1.5 max-lg:top-[64px] max-lg:right-3"
+      className="cc-top-utilities no-print fixed right-3 top-4 z-[60] flex items-center gap-1 max-xl:right-3"
       aria-label={lang === 'zh' ? '快捷工具' : 'Utilities'}
     >
       {showCourseTools ? (
         <>
           <button
             type="button"
+            onMouseEnter={() => warmOverlay('command')}
             onClick={onOpenSearch}
             data-testid="util-search"
             title={lang === 'zh' ? '搜索考点与原页 (Ctrl+K)' : 'Search (Ctrl+K)'}
@@ -80,11 +103,43 @@ export function TopUtilities({
           </button>
           <button
             type="button"
+            onMouseEnter={() => {
+              warmOverlay('lensStudio');
+              warmLensStudioAssets();
+            }}
+            onFocus={() => {
+              warmOverlay('lensStudio');
+              warmLensStudioAssets();
+            }}
+            onClick={onOpenLensStudio}
+            data-testid="util-lenses"
+            title={lang === 'zh' ? 'Thinking Lenses 认知透镜工坊' : 'Thinking Lenses Studio'}
+            aria-label={lang === 'zh' ? '认知透镜工坊' : 'Lens Studio'}
+            className={btnCls}
+          >
+            <Sparkles className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={courseLocked}
+            onMouseEnter={() => warmOverlay('memory')}
+            onClick={onOpenMemory}
+            data-testid="util-memory"
+            title={lang === 'zh' ? '三层学情记忆档案' : 'Learning Memory (L1-L3)'}
+            aria-label={lang === 'zh' ? '学情记忆' : 'Learning Memory'}
+            className={cn(btnCls, courseLocked && 'opacity-40 cursor-not-allowed')}
+          >
+            <Brain className="size-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={courseLocked}
+            onMouseEnter={() => warmOverlay('cheatsheet')}
             onClick={onOpenCheatsheet}
             data-testid="util-cheatsheet"
-            title={lang === 'zh' ? '考前小抄与 Anki 导出' : 'Cheatsheet & Anki'}
-            aria-label={lang === 'zh' ? '考前小抄与 Anki 导出' : 'Cheatsheet & Anki'}
-            className={btnCls}
+            title={lang === 'zh' ? 'A4 考前速查表与导出' : 'Cheatsheet & Export'}
+            aria-label={lang === 'zh' ? 'A4 考前速查表与导出' : 'Cheatsheet & Export'}
+            className={cn(btnCls, courseLocked && 'opacity-40 cursor-not-allowed')}
           >
             <FileText className="size-3.5" />
           </button>
@@ -93,23 +148,63 @@ export function TopUtilities({
 
       <button
         type="button"
+        onMouseEnter={() => warmOverlay('importer')}
         onClick={onOpenImport}
         data-testid="util-import"
-        title={lang === 'zh' ? '导入课程或台账' : 'Import Course'}
-        aria-label={lang === 'zh' ? '导入课程' : 'Import'}
+        title={lang === 'zh' ? '导入课件、来源与同步' : 'Folders & Sync'}
+        aria-label={lang === 'zh' ? '导入与同步' : 'Import & Sync'}
         className={btnCls}
       >
-        <Plus className="size-4" />
+        <FolderSync className="size-3.5" />
       </button>
 
-      {/* Theme Switcher Popover */}
+      {/* One-Click Web Audio Mute Toggle */}
+      <button
+        type="button"
+        data-testid="util-sound-toggle"
+        aria-pressed={!prefs.soundEnabled}
+        onClick={() => {
+          const next = !prefs.soundEnabled;
+          setPrefs({ soundEnabled: next });
+          if (next) playSound('glint', true);
+        }}
+        title={
+          prefs.soundEnabled
+            ? lang === 'zh' ? '静音触感微音效' : 'Mute tactile SFX'
+            : lang === 'zh' ? '开启触感微音效' : 'Enable tactile SFX'
+        }
+        aria-label={prefs.soundEnabled ? (lang === 'zh' ? '静音' : 'Mute') : lang === 'zh' ? '开启音效' : 'Unmute'}
+        className={cn(
+          btnCls,
+          prefs.soundEnabled && 'text-[var(--accent)] border-[var(--accent)]/35',
+        )}
+      >
+        {prefs.soundEnabled ? <Volume2 className="size-3.5" /> : <VolumeX className="size-3.5" />}
+      </button>
+
+      {/* Quick Light/Dark Circular Wave Toggle (View Transitions API) */}
+      <AnimatedThemeToggler
+        isDark={isDarkTheme(theme)}
+        onToggle={() => {
+          playSound('snap');
+          onChangeTheme(isDarkTheme(theme) ? 'alabaster' : 'obsidian');
+        }}
+        title={lang === 'zh' ? '圆形光波切换明/暗主题' : 'Toggle light/dark theme'}
+        ariaLabel={lang === 'zh' ? '切换明暗主题' : 'Toggle dark mode'}
+        className={btnCls}
+      />
+
+      {/* Theme Switcher Popover (Primary: 书斋暖纸 / 深曜石护眼) */}
       <div ref={themeRef} className="relative">
         <button
           type="button"
-          onClick={() => setThemeOpen((v) => !v)}
+          onClick={() => {
+            playSound('pebble');
+            setThemeOpen((v) => !v);
+          }}
           data-testid="util-theme"
           aria-expanded={themeOpen}
-          title={lang === 'zh' ? '切换 Prism 主题' : 'Switch Theme'}
+          title={lang === 'zh' ? '切换双肤色与主题' : 'Switch Theme'}
           aria-label={lang === 'zh' ? '切换主题' : 'Theme'}
           className={btnCls}
         >
@@ -122,12 +217,12 @@ export function TopUtilities({
               initial={{ opacity: 0, y: 6, scale: 0.96 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 6, scale: 0.96 }}
-              transition={{ duration: 0.14 }}
+              transition={getMotionTransition('micro', prefs.motion)}
               data-testid="theme-popover"
               className="glass-panel absolute right-0 top-full z-50 mt-2 w-64 rounded-2xl p-3"
             >
               <div className="mb-2 px-1 text-xs font-semibold text-[var(--ink)]">
-                {lang === 'zh' ? 'Prism 主题' : 'Prism Themes'}
+                {lang === 'zh' ? 'Prism 主题肤色' : 'Prism Themes'}
               </div>
               <div className="grid grid-cols-2 gap-2">
                 {(Object.keys(THEME_META) as ThemeName[]).map((key) => {
@@ -140,6 +235,7 @@ export function TopUtilities({
                       data-testid={`theme-option-${key}`}
                       aria-pressed={active}
                       onClick={() => {
+                        playSound('snap');
                         onChangeTheme(key);
                         setThemeOpen(false);
                       }}
@@ -151,11 +247,10 @@ export function TopUtilities({
                       )}
                     >
                       <div className="mb-1.5 flex w-full items-center gap-1">
-                        {meta.swatch.map((hex, i) => (
+                        {SWATCH_CLASSES[key].map((cls, i) => (
                           <span
                             key={i}
-                            className="h-3.5 flex-1 rounded-sm border border-black/10"
-                            style={{ backgroundColor: hex }}
+                            className={cn('h-3.5 flex-1 rounded-sm border border-black/10', cls)}
                           />
                         ))}
                       </div>
@@ -176,9 +271,10 @@ export function TopUtilities({
 
       <button
         type="button"
+        onMouseEnter={() => warmOverlay('settings')}
         onClick={onOpenSettings}
         data-testid="util-settings"
-        title={lang === 'zh' ? '模型与预算设置' : 'Model Settings'}
+        title={lang === 'zh' ? '模型、视觉识图与预算设置' : 'Model & Vision Settings'}
         aria-label={lang === 'zh' ? '模型设置' : 'Settings'}
         className={cn(
           btnCls,
@@ -190,47 +286,76 @@ export function TopUtilities({
 
       <button
         type="button"
-        onClick={onToggleLang}
+        onClick={() => {
+          playSound('pebble');
+          onToggleLang();
+        }}
         data-testid="util-lang"
         title={lang === 'zh' ? 'Switch to English' : '切换中文'}
-        className="inline-flex h-8 items-center justify-center rounded-full border border-[var(--line)]/80 bg-[var(--card)]/78 px-2.5 text-[11px] font-semibold text-[var(--mute)] backdrop-blur-md hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors cursor-pointer"
+        className="inline-flex h-7 items-center justify-center rounded-full border border-[var(--line)]/80 bg-[var(--card)]/90 px-2 text-[10.5px] font-semibold text-[var(--mute)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors cursor-pointer"
       >
         {lang === 'zh' ? 'EN' : '中'}
       </button>
 
-      <HelpPopover title={lang === 'zh' ? '工作台说明与快捷键' : 'Guide & Shortcuts'}>
-        <div className="space-y-2.5">
-          <div>
-            <div className="font-semibold text-[var(--ink)]">
-              {lang === 'zh' ? '快捷键' : 'Shortcuts'}
+      <HelpPopover
+        size="compact"
+        testId="util-help"
+        title={lang === 'zh' ? 'v5.0 帮助与快捷键' : 'v5.0 Help & Shortcuts'}
+      >
+        {(closeHelp) => (
+          <div className="space-y-2.5">
+            {onReplayOnboarding ? (
+              <button
+                type="button"
+                data-testid="util-replay-onboarding"
+                onMouseEnter={() => warmOverlay('onboarding')}
+                onClick={() => {
+                  closeHelp();
+                  onReplayOnboarding();
+                }}
+                className="w-full rounded-xl border border-[var(--accent)]/45 bg-[var(--tint)]/65 px-3 py-2 text-center text-xs font-semibold text-[var(--accent)] hover:brightness-95 cursor-pointer"
+              >
+                {lang === 'zh' ? '重看新手教程（6 步完整指南）' : 'Replay 6-Step Tutorial'}
+              </button>
+            ) : null}
+            <div>
+              <div className="font-semibold text-[var(--ink)]">
+                {lang === 'zh' ? '常用快捷键' : 'Shortcuts'}
+              </div>
+              <div className="mt-1 space-y-1 text-[11px]">
+                <div className="flex items-center justify-between gap-2">
+                  <span>{lang === 'zh' ? '全局命令与原页搜索' : 'Command & page search'}</span>
+                  <span className="cc-kbd">Ctrl/⌘ K</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span>{lang === 'zh' ? '快速切换 6 大视图' : 'Switch 6 main views'}</span>
+                  <span className="cc-kbd">Alt + 1~6</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span>{lang === 'zh' ? '识图页粘贴截图解题' : 'Paste screenshot in Vision'}</span>
+                  <span className="cc-kbd">Ctrl/⌘ V</span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span>{lang === 'zh' ? '关闭弹窗 / 跳过教程' : 'Close dialog / skip guide'}</span>
+                  <span className="cc-kbd">Esc</span>
+                </div>
+              </div>
+              <p className="mt-1.5 text-[11px]">
+                {lang === 'zh' ? '选中原页/私教/解析文本 → 弹出「划词小助教」' : 'Select text in notes/solutions → Little Tutor'}
+              </p>
             </div>
-            <p className="mt-0.5">
-              <code>Ctrl/⌘ K</code> — {lang === 'zh' ? '全局搜索考点与原页' : 'Search concepts & pages'}
-              <br />
-              <code>Esc</code> — {lang === 'zh' ? '关闭当前抽屉或浮层' : 'Close drawer or popover'}
-            </p>
-          </div>
-          <div>
-            <div className="font-semibold text-[var(--ink)]">
-              {lang === 'zh' ? '离线优先与字符预算' : 'Offline-First & Budget'}
+            <div className="border-t border-[var(--line)]/70 pt-2">
+              <div className="font-semibold text-[var(--ink)]">
+                {lang === 'zh' ? '严格 CSP 与离线优先' : 'Strict CSP & Offline-First'}
+              </div>
+              <p className="mt-0.5 text-[11px]">
+                {lang === 'zh'
+                  ? `零外链、全本地 SQLite。上下文预算上限 ${settings?.context_limit ?? 12000} 字。`
+                  : `Zero CDN, local SQLite. Context budget: ${settings?.context_limit ?? 12000} chars.`}
+              </p>
             </div>
-            <p className="mt-0.5">
-              {lang === 'zh'
-                ? `启动、切换课程与本地精讲/刷题/模考绝不自动调用外部模型。上下文预算上限 ${settings?.context_limit ?? 12000} 字（互动私教单次上限 12,000 字）。`
-                : `Startup and local study never auto-call remote models. Context budget: ${settings?.context_limit ?? 12000} chars (interactive tutor cap 12,000).`}
-            </p>
           </div>
-          <div>
-            <div className="font-semibold text-[var(--ink)]">
-              {lang === 'zh' ? '终端隔离徽章说明' : 'CLI Isolation Badges'}
-            </div>
-            <p className="mt-0.5">
-              {lang === 'zh'
-                ? '「只读沙箱」表示支持非交互只读参数（Claude / Codex / AGY）；「仅目录隔离」表示无已验证的禁工具开关（豆包），请留意终端权限提示。'
-                : 'Read-only sandbox indicates verified read-only flags (Claude / Codex / AGY); Directory-only isolation (Doubao) lacks a verified tool-off flag.'}
-            </p>
-          </div>
-        </div>
+        )}
       </HelpPopover>
     </div>
   );

@@ -1,9 +1,11 @@
 import argparse
 import json
+import os
 import re
 import signal
 import sys
 import threading
+import webbrowser
 from pathlib import Path
 from .db import DEFAULT
 from .learn import ACTIONS, TASKS
@@ -30,8 +32,9 @@ def arguments():
     common(p)
     commands = p.add_subparsers(dest="action", required=True)
     base = (
-        "serve demo courses setup ingest doctor settings status next submit-intuition "
-        "grade confidence variant tag cheatsheet search info issues ask page graph export-anki"
+        "mcp serve demo demo_clear courses setup ingest ingest_preview doctor settings check_update status next submit-intuition "
+        "grade confidence variant tag cheatsheet search info issues ask page graph export-anki "
+        "sync folders tree index coach_mode overview dashboard exam_lock paper_sources paper_split"
     ).split()
     for name in base + sorted(
         ACTIONS | TASKS | tutor.ACTIONS | mock_exam.ACTIONS | srs.ACTIONS
@@ -40,14 +43,23 @@ def arguments():
         common(q)
         if name == "export-anki":
             q.add_argument("-o", "--output", type=Path)
+        if name == "ingest_preview":
+            q.add_argument("path")
+            q.add_argument("--safe", action="store_true")
+        if name == "lesson_start":
+            q.add_argument(
+                "--template", choices=["stem_formula", "domain_anchor", "cybersec_ops"]
+            )
         if name in tutor.ACTIONS:
-            if name == "tutor_start":
+            if name in {"tutor_start", "lesson_start"}:
                 q.add_argument("id", type=int)
                 q.add_argument("--mode", choices=["interactive", "quick_card"])
                 q.add_argument("--pages", nargs="+", type=int)
             else:
                 q.add_argument("session_id", type=int)
-            if name in {"tutor_reply", "tutor_followup"}:
+            if name == "tutor_reply":
+                q.add_argument("message", nargs="?")
+            if name == "tutor_followup":
                 q.add_argument("message")
         if name == "review_queue":
             q.add_argument("--limit", type=int)
@@ -63,12 +75,22 @@ def arguments():
             q.add_argument("--day-start", type=int)
             q.add_argument("--duration-ms", type=int)
         if name == "mock_create":
+            q.add_argument("--mode", choices=["closed", "open"])
+            q.add_argument("--blueprint", type=json.loads)
             q.add_argument("--count", type=int)
             q.add_argument("--duration-min", type=int)
             q.add_argument("--total-points", type=int)
             q.add_argument("--title")
-        if name in {"mock_get", "mock_save", "mock_submit"}:
+        if name in {"mock_get", "mock_save", "mock_submit", "mock_adjudicate"}:
             q.add_argument("exam_id", type=int)
+        if name in {"mock_create", "mock_submit"}:
+            q.add_argument("--dual-grade", action=argparse.BooleanOptionalAction)
+        if name in {"tutor_reply", "grade", "mock_save"}:
+            q.add_argument("--media-id", type=int)
+        if name == "mock_adjudicate":
+            q.add_argument("item_id", type=int)
+            q.add_argument("decision", choices=["primary", "auxiliary", "review"])
+            q.add_argument("--revision", type=int)
         if name == "mock_save":
             q.add_argument("item_id", type=int)
             q.add_argument("--student-answer")
@@ -78,24 +100,48 @@ def arguments():
             q.add_argument("--mistake-tag")
         if name == "mock_submit":
             q.add_argument("--tier", choices=["core", "light"])
+            q.add_argument("--text-only", action="store_true")
         if name in tutor.ACTIONS | {"mock_create", "mock_submit"}:
             q.add_argument(
                 "--offline", action="store_true", help="Use local teaching and grading"
             )
         if name in ("ingest", "setup"):
+            q.add_argument("--coach-mode", choices=["strict", "free"])
             q.add_argument("--template")
             q.add_argument("--exam")
             q.add_argument("--mode", choices=["open", "closed"])
             q.add_argument("--weights")
             q.add_argument("--daily-hours", type=float)
+        if name == "coach_mode":
+            q.add_argument("coach_mode", choices=["strict", "free"], nargs="?")
+        if name == "overview":
+            q.add_argument("--minutes", type=int)
+        if name in ("ingest", "sync", "index", "paper_split"):
+            q.add_argument("--index-mode", choices=["auto", "directory", "ai"])
+            q.add_argument("--offline", action="store_true")
+        if name == "paper_split":
+            q.add_argument("--file-id", type=int)
+            q.add_argument("--answer-file-id", type=int)
+        if name in ("ingest", "sync"):
+            q.add_argument("--verify-hash", action="store_true")
+        if name == "sync":
+            q.add_argument("--folder-ids", nargs="+", type=int)
         if name == "ingest":
-            q.add_argument("path")
+            q.add_argument("--paper-source", action="store_true")
+            q.add_argument("paths", nargs="+")
             q.add_argument(
                 "--safe",
                 action="store_true",
+                default=None,
                 help="Only knowledge-base and question-bank text",
             )
         if name == "serve":
+            q.add_argument(
+                "--lan", action="store_true", help="Enable PIN-paired mobile sync"
+            )
+            q.add_argument("--cert", help="Trusted TLS certificate chain (PEM)")
+            q.add_argument("--key", help="TLS private key file (PEM)")
+            q.add_argument("--no-open", action="store_true")
             q.add_argument("--port", type=int, default=8765)
             q.add_argument(
                 "--demo",
@@ -145,6 +191,7 @@ def arguments():
                 help="Prioritize related page IDs",
             )
         if name == "grade":
+            q.add_argument("answer", nargs="?")
             q.add_argument("--uncertain", action="store_true", default=None)
         if name == "confidence":
             group = q.add_mutually_exclusive_group(required=True)
@@ -153,7 +200,6 @@ def arguments():
         arg = {
             "search": "query",
             "submit-intuition": "intuition",
-            "grade": "answer",
             "tag": "tag",
             "ask": "task",
             "followup": "message",
@@ -176,6 +222,17 @@ def run_model(data, course, **args):
         signal.signal(signal.SIGINT, previous)
 
 
+def open_browser(url, disabled=False):
+    if disabled or any(
+        os.environ.get(key) for key in ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+    ):
+        return
+    try:
+        webbrowser.open(url)
+    except (OSError, webbrowser.Error):
+        pass
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -187,15 +244,38 @@ def main():
         data = a.pop("data_dir", DEFAULT).expanduser().resolve()
         machine = a.pop("json", False)
         action = a.pop("action")
-        course = a.pop("course", "Orbit")
+        course = a.pop(
+            "course",
+            "" if action in {"demo", "demo_clear", "ingest_preview"} else "Orbit",
+        )
+        if action == "mcp":
+            from .mcp_server import serve
+
+            return serve(data)
         if action == "serve":
             from .web import server
 
-            with server(data, a["port"]) as srv:
+            tls = None
+            if "cert" in a or "key" in a:
+                import ssl
+
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls.load_cert_chain(a["cert"], a["key"])
+            with server(data, a["port"], lan=a["lan"], tls=tls) as srv:
                 if a["demo"]:
                     handle(data, "demo")
-                url = f"http://127.0.0.1:{srv.server_port}"
-                print(json.dumps({"url": url}) if machine else url, flush=True)
+                url = f"{srv.scheme}://127.0.0.1:{srv.server_port}"
+                info = {"url": url}
+                if srv.pairing:
+                    info.update(
+                        pin=srv.pairing.pin,
+                        urls=srv.pairing.info(srv.scheme, srv.server_port)["urls"],
+                    )
+                print(json.dumps(info) if machine or srv.pairing else url, flush=True)
+                if not a["no_open"]:
+                    threading.Thread(
+                        target=open_browser, args=(url,), daemon=True
+                    ).start()
                 try:
                     srv.serve_forever()
                 except KeyboardInterrupt:
@@ -216,7 +296,9 @@ def main():
                 a["card"] = parse_json(raw)
             elif "note" not in a:
                 raise ValueError("Supply a note or card")
-        if action in TASKS | tutor.ACTIONS | {"mock_create", "mock_submit"}:
+        if action in TASKS | tutor.ACTIONS | {"mock_create", "mock_submit"} or (
+            action == "grade" and "media_id" in a
+        ):
             a["task"] = action
             action = "ask"
         if action == "export-anki":

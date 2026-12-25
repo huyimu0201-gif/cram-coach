@@ -11,12 +11,54 @@ import re
 import stat
 from zipfile import ZipFile
 
+from . import material_tier
 
-TEXT = {".md", ".txt", ".csv", ".json", ".log"}
-DOCUMENT = {".pdf", ".pptx", ".docx"}
+SNIPPETS = {".http", ".log", ".sql", ".sh", ".py", ".c"}
+TEXT = {".md", ".txt", ".csv", ".json"} | SNIPPETS
+DOCUMENT = {".pdf", ".pptx", ".docx", ".doc", ".ppt"}
 BLOCKED = set(
-    ".iso .exe .zip .rar .e01 .vmdk .db .sqlite .sqlite3 .7z .tar .gz .img .raw .vhd .vhdx .dmg .dll .msi".split()
+    """
+    .iso .zip .rar .db .sqlite .sqlite3 .7z .tar .gz .img .raw .dmg .dd .aff .e01
+    .vmdk .vmem .vmsn .vmss .vmsd .vmx .vdi .vhd .vhdx .qcow .qcow2 .ova .ovf
+    .exe .dll .msi .bin .sys .com .scr .so .o .a .obj .dylib .wasm .elf
+    .apk .apks .aab .dex .odex .smali .pyc .pyo .pyd .class .jar .war .aar
+    .pcap .pcapng .dmp .mem .zst .xz .bz2
+    """.split()
 )
+SKIP_FILES = {"package-lock.json", "composer.lock", "thumbs.db"}
+SKIP_DIRS = {
+    ".git",
+    ".svn",
+    ".hg",
+    ".venv",
+    "venv",
+    "node_modules",
+    "site-packages",
+    "__pycache__",
+    ".mypy_cache",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".gradle",
+    ".idea",
+    ".vscode",
+    "__macosx",
+    "smali",
+    "apktool",
+}
+ROLES = {
+    "question_bank": re.compile(
+        r"题库|试卷|真题|习题|练习|试题|questions?|bank|papers?|exams?(?![a-z])|quizzes|quiz|exercise",
+        re.I,
+    ),
+    "review": re.compile(r"复习|冲刺|提纲|考点|总结|review|revision|summary", re.I),
+    "lab": re.compile(
+        r"实训|实验|实操|实务|案例|上机|实践|(?<![a-z])labs?|cases?|workshop", re.I
+    ),
+    "lecture": re.compile(
+        r"讲义|课件|教材|教案|授课|lecture|slides?|lessons?|ppt|courseware", re.I
+    ),
+}
+OLE = bytes.fromhex("D0CF11E0A1B11AE1")
 PAGE = r"^##[ \t]+(?:第[ \t]*(\d+)[ \t]*页|Page[ \t]+(\d+))[^\n]*$"
 RULES = {
     "question": r"^(?:(?:题干|题目|问题|Q(?:uestion)?\b)\s*[:：]|(?:第\s*)?\d{1,5}(?:题|[.、．)）]))\s*[:：]?\s*(.*)",
@@ -30,43 +72,42 @@ class Notice(Exception):
     """Reason code safe to expose without including exception text."""
 
 
-def pdf(blob):
+def pdf(blob, *, probe=False):
     if re.search(rb"/Encrypt\b", blob):
         raise Notice("encrypted")
     if b"%%EOF" not in blob or not re.match(rb"%PDF-\d\.\d", blob):
         raise Notice("damaged")
-    from pypdf import PdfReader
+    from .documents import pdf as extract
 
-    reader = PdfReader(BytesIO(blob))
-    if reader.is_encrypted:
-        raise Notice("encrypted")
-    return [page.extract_text() or "" for page in reader.pages]
+    return extract(blob, probe=True) if probe else extract(blob)
 
 
 def word(blob):
-    from docx import Document
+    from .documents import word as extract
 
-    doc = Document(BytesIO(blob))
-    lines = [p.text for p in doc.paragraphs]
-    lines.extend(
-        " | ".join(c.text for c in row.cells) for t in doc.tables for row in t.rows
-    )
-    return ["\n".join(lines)]
+    return extract(blob)
 
 
 def slides(blob):
-    from pptx import Presentation
+    from .documents import slides as extract
 
-    return [
-        "\n".join(s.text for s in slide.shapes if s.has_text_frame)
-        for slide in Presentation(BytesIO(blob)).slides
-    ]
+    return extract(blob)
 
 
 ADAPTERS = {"pdf": pdf, "word/document.xml": word, "ppt/presentation.xml": slides}
 
 
-def decode(blob, ext):
+def decode(blob, ext, *, source=None):
+    if blob.startswith(OLE):
+        if "EncryptedPackage".encode("utf-16le") in blob:
+            raise Notice("encrypted")
+        if ext in (".doc", ".ppt"):
+            from .documents import legacy_office
+
+            return legacy_office(blob, ext, source)
+        raise Notice("unsupported")
+    if ext in SNIPPETS and blob.startswith((b"%PDF-", b"PK\x03\x04", b"\x7fELF")):
+        raise Notice("blocked")
     if blob.startswith(b"%PDF-"):
         kind = "pdf"
     elif blob.startswith(b"PK\x03\x04"):
@@ -79,12 +120,6 @@ def decode(blob, ext):
             kind = next((k for k in ADAPTERS if k in z.namelist() and "/" in k), None)
             if not kind:
                 raise Notice("damaged")
-    elif blob.startswith(bytes.fromhex("D0CF11E0A1B11AE1")):
-        raise Notice(
-            "encrypted"
-            if "EncryptedPackage".encode("utf-16le") in blob
-            else "unsupported"
-        )
     elif ext in TEXT:
         if blob.startswith((b"\xff\xfe", b"\xfe\xff")):
             text = blob.decode("utf-16")
@@ -95,7 +130,12 @@ def decode(blob, ext):
                 text = blob.decode("utf-8-sig")
             except UnicodeDecodeError:
                 text = blob.decode("gb18030")
-        return [text.replace("\r\n", "\n").replace("\r", "\n")]
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+        if ext in SNIPPETS:
+            from .documents import snippets
+
+            return snippets(text)
+        return [text]
     else:
         raise Notice("damaged")
     return ADAPTERS[kind](blob)
@@ -105,6 +145,8 @@ def split_pages(parts, cfg):
     """Read scalar front matter and preserve explicit (possibly nonconsecutive) folios."""
     if not parts:
         raise Notice("damaged")
+    if hasattr(parts[0], "images"):
+        return dict(title="", ocr="", source=""), enumerate(parts, 1)
     meta = {}
     m = re.match(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", parts[0], re.S)
     if m:
@@ -178,14 +220,40 @@ def table_questions(lines):
             yield stem, "\n".join(options), answer, analysis
 
 
+def _marked_lines(body):
+    """Keep fenced examples literal, even when they contain bank syntax."""
+    lines = body.splitlines()
+    start, fence = 0, ""
+    for index, line in enumerate(lines):
+        if fence:
+            marker = line.strip()
+            if marker.startswith(fence) and not marker.strip(fence[0]):
+                for i in range(start, index + 1):
+                    yield lines[i], True
+                fence = ""
+        elif marker := re.match(r"^\s*(```+|~~~+)", line):
+            start, fence = index, marker[1]
+        else:
+            yield line, False
+    if fence:
+        # Never allow an unmatched opener to absorb a later answer into the stem.
+        for i in range(start, len(lines)):
+            yield lines[i], False
+
+
 def questions(body, rules, bank):
     lines = [
-        re.sub(r"^(?:#+|[-*])\s+", "", line.strip().replace("**", ""))
-        for line in body.splitlines()
+        (
+            line
+            if code
+            else re.sub(r"^(?:#+|[-*])\s+", "", line.strip().replace("**", "")),
+            code,
+        )
+        for line, code in _marked_lines(body)
     ]
-    rows = list(table_questions(lines))
+    rows = list(table_questions("" if code else line for line, code in lines))
     if rows:
-        lines = [x for x in lines if x.count("|") < 2]
+        lines = [(x, code) for x, code in lines if code or x.count("|") < 2]
     item = None
     field = 0
 
@@ -193,7 +261,11 @@ def questions(body, rules, bank):
         if item and item[0] and (bank or item[1] or item[2]):
             rows.append(tuple("\n".join(lines).strip() for lines in item))
 
-    for line in lines:
+    for line, code in lines:
+        if code:
+            if item:
+                item[field].append(line)
+            continue
         if not line:
             continue
         for name in ("analysis", "answer", "option", "question"):
@@ -226,6 +298,7 @@ def anchor_for(body, template, title, cfg):
     defaults = {
         "stem_formula": r"=|公式|定理|theorem|∑|≈",
         "domain_anchor": r"第.{1,8}条|GB[-/ ]|步骤|命令|→|流程|rule|command",
+        "cybersec_ops": r"核心流程|链路|流程|步骤|原理|特征|防护|第.{1,8}条|→|HTTP/\d|^#",
     }
     pattern = cfg.get("anchors", {}).get(template, defaults.get(template, r"^#"))
     for line in body.splitlines():
@@ -235,27 +308,284 @@ def anchor_for(body, template, title, cfg):
 
 
 def linked(path):
-    info = path.lstat()
+    return _link_info(path.lstat())
+
+
+def _link_info(info):
     return stat.S_ISLNK(info.st_mode) or bool(
         getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
     )
 
 
-def ingest(db, root, course, config=None, *, safe=False):
-    root = Path(root).expanduser().absolute()
-    if linked(root) or not root.is_dir():
+def roots(db, course):
+    return db.execute(
+        """SELECT r.*,count(b.path) AS files FROM source_roots r
+        LEFT JOIN bindings b ON b.root_id=r.id WHERE r.course=? GROUP BY r.id ORDER BY r.id""",
+        (course,),
+    ).fetchall()
+
+
+def source_dir(db, root):
+    data = Path(db.execute("pragma database_list").fetchone()[2]).parent
+    return _source_path(data, root)
+
+
+def _source_path(data, root):
+    if not isinstance(root, (str, Path)) or not str(root).strip():
+        raise ValueError("Expected a source directory")
+    path = Path(root).expanduser().absolute()
+    if not path.is_dir() or any(linked(item) for item in (path, *path.parents)):
         raise ValueError("Expected a regular source directory")
-    root = root.resolve()
-    data = Path(db.execute("pragma database_list").fetchone()[2]).parent.resolve()
-    if data.is_relative_to(root):
-        raise ValueError("Keep the data directory outside the course")
+    path = path.resolve()
+    data = Path(data).expanduser().resolve()
+    if data.is_relative_to(path) or path.is_relative_to(data):
+        raise ValueError("Keep sources separate from study data")
+    return path
+
+
+def _skip_dir(name):
+    return name in SKIP_DIRS or name.startswith("smali_classes")
+
+
+def _entries(folder):
+    """Prune noise before stat, per-file progress, hashing, or converter lookup."""
+    if _skip_dir(folder.name.lower()) or linked(folder):
+        return [], [], ["."]
+    directories, files, blocked = [], [], []
+    with os.scandir(folder) as entries:
+        for entry in entries:
+            name = entry.name
+            key = name.lower()
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if not _skip_dir(key) and not _link_info(
+                        entry.stat(follow_symlinks=False)
+                    ):
+                        directories.append(entry)
+                        continue
+                elif not entry.is_symlink():
+                    ext = os.path.splitext(key)[1]
+                    if (
+                        ext not in BLOCKED
+                        and not re.fullmatch(r"\.(?:ex?|lx?)\d{2,3}", ext)
+                        and not key.startswith("~$")
+                        and key not in SKIP_FILES
+                    ):
+                        files.append((entry, ext))
+                        continue
+            except OSError:
+                pass
+            blocked.append(name)
+    return directories, files, blocked
+
+
+def _scan(root, safe, limit):
+    """One metadata-only walker for previews, imports and incremental sync."""
+    pending = [root]
+    while pending:
+        base = pending.pop()
+        try:
+            directories, files, blocked = _entries(base)
+        except OSError:
+            yield base, [], ["."], []
+            continue
+        pending.extend(sorted((base / d.name for d in directories), reverse=True))
+        prefix = (Path(root.name) / base.relative_to(root)).as_posix() + "/"
+        documents, oversize = [], []
+        for entry, ext in files:
+            name = entry.name
+            relative = prefix + name
+            bank = "题库" in relative or "question" in relative.lower()
+            try:
+                info = entry.stat(follow_symlinks=False)
+                if _link_info(info) or not stat.S_ISREG(info.st_mode):
+                    blocked.append(name)
+                elif info.st_size > limit:
+                    oversize.append(name)
+                elif ext not in TEXT and ext not in DOCUMENT:
+                    blocked.append(name)
+                elif safe and (
+                    ext not in {".md", ".txt"} or not (bank or "_知识库md" in relative)
+                ):
+                    blocked.append(name)
+                else:
+                    documents.append((name, bank))
+            except OSError:
+                blocked.append(name)
+        yield base, documents, blocked, oversize
+
+
+def _role(folder):
+    for part in reversed(folder.parts):
+        for role, pattern in ROLES.items():
+            if pattern.search(part):
+                return role
+    return "other"
+
+
+def ingest_preview(data_dir, path, safe=False, config=None):
+    """Inspect first-level courses without opening materials or modifying the DB."""
+    if type(safe) is not bool:
+        raise ValueError("Expected boolean safe")
+    root = _source_path(data_dir, path)
     cfg = (config or {}).get("ingest", {})
     limit = int(cfg.get("max_mb", 50) * 1024**2)
-    rules = {k: re.compile(cfg.get(k + "_pattern", v), re.I) for k, v in RULES.items()}
-    template = db.execute(
-        "select template from courses where name=?", (course,)
-    ).fetchone()[0]
-    stats = dict.fromkeys(
+    folders, _, blocked = _entries(root)
+    totals = dict(courses=[], documents=0, skipped_noise=len(blocked), oversize=0)
+    for entry in sorted(folders, key=lambda item: item.name.casefold()):
+        name = entry.name
+        if not name.strip() or len(name) > 120 or not name.isprintable():
+            totals["skipped_noise"] += 1
+            continue
+        attrs = getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0)
+        hidden = (
+            name.startswith(("_", "."))
+            or attrs & stat.FILE_ATTRIBUTE_HIDDEN
+            or re.search(r"备份|运维|backup|maintenance", name, re.I)
+        )
+        course = root / name
+        item = dict(
+            course=name, documents=0, skipped_noise=0, oversize=0, roles=[], files=[]
+        )
+        for base, files, skipped, large in _scan(course, safe, limit):
+            item["documents"] += len(files)
+            item["skipped_noise"] += len(skipped)
+            item["oversize"] += len(large)
+            if files:
+                folder = base.relative_to(course)
+                item["files"].extend(
+                    material_tier.predict((folder / filename).as_posix())
+                    for filename, _ in sorted(files)
+                )
+                item["roles"].append(
+                    dict(
+                        name=folder.as_posix(), role=_role(folder), documents=len(files)
+                    )
+                )
+        item["selected"] = not hidden and item["documents"] > 0
+        totals["courses"].append(item)
+        for metric in ("documents", "skipped_noise", "oversize"):
+            totals[metric] += item[metric]
+    return totals
+
+
+def _stamp(info):
+    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
+def _relink(db, previous, current):
+    """Versions are immutable. Preserve old sources for previous exams and cards."""
+    if (
+        not previous
+        or previous == current
+        or db.execute("SELECT 1 FROM bindings WHERE file_id=?", (previous,)).fetchone()
+    ):
+        return
+    db.execute("INSERT OR IGNORE INTO retired_files VALUES(?)", (previous,))
+    rows = db.execute(
+        "SELECT id,num,anchor,body FROM pages WHERE file_id=?", (current,)
+    ).fetchall()
+    # Pair unchanged pages first so an inserted page cannot steal a saved topic.
+    old = db.execute(
+        "SELECT id,num,anchor,body FROM pages WHERE file_id=?", (previous,)
+    ).fetchall()
+    unmatched = {p["id"]: p for p in rows}
+    pairs = {}
+    for fields in (("body", "anchor"), ("anchor", "num"), ("anchor",), ("num",)):
+        lookup = {}
+        for p in unmatched.values():
+            key = tuple(p[k] for k in fields)
+            lookup[key] = p["id"] if key not in lookup else None
+        for p in old:
+            if p["id"] in pairs:
+                continue
+            pid = lookup.get(tuple(p[k] for k in fields))
+            if pid in unmatched:
+                pairs[p["id"]] = pid
+                del unmatched[pid]
+    for before, after in pairs.items():
+        # A folio number alone does not identify a skill. If an automatic topic
+        # changed, let the reducer match the new topic across all live files.
+        db.execute(
+            """INSERT OR IGNORE INTO concept_pages(concept_id,page_id,position)
+            SELECT m.concept_id,?,m.position FROM concept_pages m JOIN concepts c
+            ON c.id=m.concept_id JOIN pages old ON old.id=m.page_id
+            JOIN pages fresh ON fresh.id=?
+            WHERE m.page_id=? AND c.active AND (c.locked OR c.origin='model'
+              OR (old.anchor=fresh.anchor AND (old.anchor!=old.title OR old.body=fresh.body)))""",
+            (after, after, before),
+        )
+
+
+def _save_pages(db, course, fid, path, parts, template, cfg, bank, rules, issue, stats):
+    from . import media
+
+    meta, pages = split_pages(parts, cfg)
+    title = meta["title"] or Path(meta["source"].replace("\\", "/")).stem or path.stem
+    ocr = meta["ocr"].lower() not in {"", "false", "0", "no", "否", "none", "null"}
+    literal = path.suffix.lower() in SNIPPETS
+    for num, page in pages:
+        text = page.rstrip("\n") if literal else page.strip()
+        compact = "".join(text.split())
+        scan = bool(getattr(page, "ocr", False))
+        if len(compact) < 40 or scan:
+            issue("scan" if scan else "low_density")
+            stats["ocr"] += 1
+        counts = Counter(
+            line.strip() for line in text.splitlines() if len(line.strip()) >= 12
+        )
+        duplicated = sum(
+            len(line) * (count - 1) for line, count in counts.items() if count >= 4
+        )
+        if not hasattr(page, "images") and (
+            (len(compact) >= 40 and compact in (compact + compact)[1:-1])
+            or duplicated > len(text) / 2
+        ):
+            issue("repeated_layer")
+            continue
+        explicit = re.search(r"(?im)^\s*(?:Anchor|锚点)\s*[:：]\s*(.+)$", text)
+        main, marker, notes = text.partition("【演讲者备注】")
+        quiz = [] if literal else questions(main, rules, bank)
+        if quiz:
+            # Keep lecture text around a bank, but never leak answers in page prompts.
+            prefix = []
+            for line, code in _marked_lines(main):
+                if code:
+                    prefix.append(line)
+                    continue
+                if rules["question"].match(line.strip().lstrip("# ")) or "|" in line:
+                    break
+                if not re.match(r"(?i)^\s*(?:Anchor|锚点)\s*[:：]", line):
+                    prefix.append(line)
+            text = "\n".join(prefix + [f"{q[0]}\n{q[1]}" for q in quiz])
+            if marker:
+                text += "\n" + marker + notes
+        caption = getattr(page, "heading", "") or title
+        anchor = (
+            explicit[1][:240] if explicit else anchor_for(text, template, caption, cfg)
+        )
+        pid = db.execute(
+            """INSERT INTO pages(course,file_id,filename,num,title,body,ocr,anchor)
+            VALUES (?,?,?,?,?,?,?,?)""",
+            (course, fid, path.name, num, caption, text, int(ocr or scan), anchor),
+        ).lastrowid
+        db.execute(
+            "INSERT INTO idx(rowid,title,anchor,body) VALUES (?,?,?,?)",
+            (pid, caption, anchor, text),
+        )
+        db.executemany(
+            "INSERT INTO questions(course,page_id,stem,options,answer,analysis) VALUES (?,?,?,?,?,?)",
+            [(course, pid, *q) for q in quiz],
+        )
+        for raw in getattr(page, "images", ()):
+            if media.attach(db, course, pid, raw) is None:
+                issue("unreadable_image")
+        stats["pages"] += 1
+        stats["questions"] += len(quiz)
+
+
+def empty_stats():
+    return dict.fromkeys(
         (
             "files",
             "pages",
@@ -263,30 +593,99 @@ def ingest(db, root, course, config=None, *, safe=False):
             "duplicates",
             "oversize",
             "blocked",
+            "skipped_noise",
+            "missing_adapter",
             "issues",
             "ocr",
+            "unchanged",
+            "updated",
         ),
         0,
     )
 
+
+def ingest(
+    db,
+    root,
+    course,
+    config=None,
+    *,
+    safe=None,
+    verify_hash=False,
+    progress=None,
+    paper_source=False,
+    tier_batch=None,
+):
+    from . import papers
+
+    root = source_dir(db, root)
+    if (
+        safe is not None
+        and type(safe) is not bool
+        or type(verify_hash) is not bool
+        or type(paper_source) is not bool
+    ):
+        raise ValueError("Expected boolean flags")
+    cfg = (config or {}).get("ingest", {})
+    limit = int(cfg.get("max_mb", 50) * 1024**2)
+    rules = {k: re.compile(cfg.get(k + "_pattern", v), re.I) for k, v in RULES.items()}
+    template = db.execute(
+        "SELECT template FROM courses WHERE name=?", (course,)
+    ).fetchone()[0]
+    db.execute(
+        "INSERT OR IGNORE INTO source_roots(course,root,safe) VALUES(?,?,?)",
+        (course, str(root), int(bool(safe))),
+    )
+    rid, restricted = db.execute(
+        "SELECT id,safe FROM source_roots WHERE course=? AND root=?",
+        (course, str(root)),
+    ).fetchone()
+    if safe is None:
+        safe = bool(restricted)
+    elif safe != restricted:
+        db.execute("UPDATE source_roots SET safe=? WHERE id=?", (safe, rid))
+        db.execute("UPDATE bindings SET stamp='' WHERE root_id=?", (rid,))
+    stats = empty_stats()
+
     def issue(reason):
-        db.execute("insert into issues values (?,?,?)", (course, rel, reason))
+        if not db.execute(
+            "SELECT 1 FROM issues WHERE course=? AND path=? AND reason=?",
+            (course, rel, reason),
+        ).fetchone():
+            db.execute("INSERT INTO issues VALUES (?,?,?)", (course, rel, reason))
         stats["issues"] += 1
         if reason.startswith("duplicate_"):
             stats["duplicates"] += 1
-        if reason in ("oversize", "blocked"):
+        if reason in ("oversize", "blocked", "missing_adapter"):
             stats[reason] += 1
+        if reason == "blocked":
+            stats["skipped_noise"] += 1
 
-    for folder, dirs, names in os.walk(root):
-        base = Path(folder)
-        for name in list(dirs):
-            path = base / name
-            if name in {".git", ".venv", "__pycache__"} or linked(path):
-                rel = path.relative_to(root).as_posix()
-                issue("blocked")
-                dirs.remove(name)
-        dirs.sort()
-        for name in sorted(names):
+    scanned = 0
+    rejected = set()
+    for base, files, blocked, oversize in _scan(root, safe, limit):
+        if blocked:
+            # Keep the existing issues ledger without committing once per noise file.
+            prefix = base.relative_to(root).as_posix() + "/" if base != root else ""
+            db.executemany(
+                """INSERT INTO issues SELECT :course,:path,'blocked'
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM issues
+                    WHERE course=:course AND path=:path AND reason='blocked'
+                )""",
+                (dict(course=course, path=prefix + name) for name in blocked),
+            )
+            for k in ("issues", "blocked", "skipped_noise"):
+                stats[k] += len(blocked)
+        for name in oversize:
+            rel = (base / name).relative_to(root).as_posix()
+            issue("oversize")
+        for name, bank in sorted(files):
+            if progress:
+                db.commit()
+                progress("scan", scanned, 0, name)
+                db.execute("BEGIN IMMEDIATE")
+            scanned += 1
             path = base / name
             rel = path.relative_to(root).as_posix()
             ext = path.suffix.lower()
@@ -297,45 +696,68 @@ def ingest(db, root, course, config=None, *, safe=False):
                     or not path.resolve().is_relative_to(root)
                 ):
                     raise Notice("blocked")
-                if path.stat().st_size > limit:
+                info = path.stat()
+                if info.st_size > limit:
                     raise Notice("oversize")
-                if ext in BLOCKED or ext not in TEXT | DOCUMENT:
-                    raise Notice("blocked")
-                relative = root.name + "/" + rel
-                bank = "题库" in relative or "question" in relative.lower()
-                if safe and (
-                    ext not in {".md", ".txt"}
-                    or not (bank or "_知识库md" in (root.name + "/" + rel))
-                ):
-                    raise Notice("blocked")
+                prior = db.execute(
+                    "SELECT file_id,stamp FROM bindings WHERE root_id=? AND path=?",
+                    (rid, rel),
+                ).fetchone()
+                stamp = _stamp(info)
+                if prior and prior["stamp"] == stamp and not verify_hash:
+                    if (
+                        paper_source
+                        and ext == ".pdf"
+                        and not papers.is_answer(db, prior["file_id"])
+                    ):
+                        papers.seal_source(db, prior["file_id"], "paper")
+                        material_tier.record(db, course, prior["file_id"], rel, "paper")
+                    stats["unchanged"] += 1
+                    continue
                 with path.open("rb") as stream:
                     head = stream.read(8)
-                    if safe and head.startswith(
-                        (b"PK\x03\x04", b"%PDF-", bytes.fromhex("D0CF11E0A1B11AE1"))
-                    ):
+                    if safe and head.startswith((b"PK\x03\x04", b"%PDF-", OLE)):
                         raise Notice("blocked")
                     blob = head + stream.read(max(0, limit + 1 - len(head)))
                 if len(blob) > limit:
                     raise Notice("oversize")
+                if _stamp(path.stat()) != stamp:
+                    raise Notice("changed_during_read")
                 digest = sha256(blob).hexdigest()
-                matches = {
-                    r[0]
-                    for r in db.execute(
-                        "select course from files where hash=?", (digest,)
-                    )
-                }
-                if course in matches:
+                if digest in rejected:
                     raise Notice("duplicate_same")
-                if matches:
-                    issue("duplicate_cross")
-                meta, pages = split_pages(decode(blob, ext), cfg)
-                if (
-                    ext == ".log"
-                    or re.search(r"日志|(?:^|[-_. ])log(?:[-_. ]|$)", name, re.I)
-                ) and len(blob.decode("utf8", "ignore").strip()) < cfg.get(
-                    "min_log_chars", 300
-                ):
-                    raise Notice("fragment")
+                matches = dict(
+                    db.execute("SELECT course,id FROM files WHERE hash=?", (digest,))
+                )
+                fid = matches.get(course)
+                if not fid:
+                    if matches:
+                        issue("duplicate_cross")
+                    # For an identified paper only probe the header and folio
+                    # count here. PDF extraction itself belongs to the resumable
+                    # split task, not a second full pass at folder-scan time.
+                    if (
+                        ext == ".pdf"
+                        and blob.startswith(b"%PDF-")
+                        and papers.detect(name, [], paper_source)
+                    ):
+                        parts = pdf(blob, probe=True)
+                    elif ext in (".doc", ".ppt"):
+                        parts = decode(blob, ext, source=root)
+                    else:
+                        parts = decode(blob, ext)
+                    if not parts:
+                        raise Notice("damaged")
+                    if ext == ".log" or re.search(
+                        r"日志|(?:^|[-_. ])log(?:[-_. ]|$)", name, re.I
+                    ):
+                        # Keep even a single structured log record; a bare word
+                        # is still a fragment under the historical size limit.
+                        line = parts[0].strip()
+                        if len(line) < cfg.get("min_log_chars", 300) and not (
+                            ext in SNIPPETS and re.search(r"[\s=:\[\],{}]", line)
+                        ):
+                            raise Notice("fragment")
             except Notice as ex:
                 issue(str(ex))
                 continue
@@ -343,80 +765,91 @@ def ingest(db, root, course, config=None, *, safe=False):
                 issue("missing_adapter")
                 continue
             except Exception:
-                # Optional binary parsers have independent, version-specific errors.
                 issue("damaged")
                 continue
 
-            fid = db.execute(
-                "insert into files(course,root,path,hash) values (?,?,?,?)",
-                (course, str(root), rel, digest),
-            ).lastrowid
-            stats["files"] += 1
-            if safe:
-                db.execute("INSERT INTO text_only VALUES (?)", (fid,))
-            title = (
-                meta["title"]
-                or Path(meta["source"].replace("\\", "/")).stem
-                or path.stem
-            )
-            ocr = int(
-                meta["ocr"].lower()
-                not in {"", "false", "0", "no", "否", "none", "null"}
-            )
-            for num, text in pages:
-                text = text.strip()
-                compact = "".join(text.split())
-                if len(compact) < 40:
-                    issue("low_density")
-                    stats["ocr"] += 1
-                counts = Counter(
-                    line.strip()
-                    for line in text.splitlines()
-                    if len(line.strip()) >= 12
-                )
-                duplicated = sum(
-                    len(line) * (count - 1)
-                    for line, count in counts.items()
-                    if count >= 4
-                )
-                if (
-                    len(compact) >= 40 and compact in (compact + compact)[1:-1]
-                ) or duplicated > len(text) / 2:
-                    issue("repeated_layer")
+            previous = prior["file_id"] if prior else None
+            role = None
+            if fid == previous and fid:
+                stats["unchanged"] += 1
+                if not paper_source:
+                    if stamp != prior["stamp"]:
+                        db.execute(
+                            "UPDATE bindings SET stamp=? WHERE root_id=? AND path=?",
+                            (stamp, rid, rel),
+                        )
                     continue
-                explicit = re.search(r"(?im)^\s*(?:Anchor|锚点)\s*[:：]\s*(.+)$", text)
-                quiz = questions(text, rules, bank)
-                if quiz:
-                    text = "\n".join(f"{q[0]}\n{q[1]}" for q in quiz)
-                anchor = (
-                    explicit[1][:240]
-                    if explicit
-                    else anchor_for(text, template, title, cfg)
-                )
-                pid = db.execute(
-                    "insert into pages(course,file_id,filename,num,title,body,ocr,anchor) values (?,?,?,?,?,?,?,?)",
-                    (course, fid, name, num, title, text, ocr, anchor),
+            elif fid:
+                issue("duplicate_same")
+            else:
+                fid = db.execute(
+                    "INSERT INTO files(course,root,path,hash) VALUES(?,?,?,?)",
+                    (course, str(root), rel, digest),
                 ).lastrowid
-                db.execute(
-                    "insert into idx(rowid,title,anchor,body) values (?,?,?,?)",
-                    (pid, title, anchor, text),
-                )
-                db.executemany(
-                    "insert into questions(course,page_id,stem,options,answer,analysis) values (?,?,?,?,?,?)",
-                    [(course, pid, *q) for q in quiz],
-                )
-                stats["pages"] += 1
-                stats["questions"] += len(quiz)
-    if stats["questions"]:
-        db.execute(
-            """
-            WITH counts AS MATERIALIZED (
-                SELECT id, count(*) OVER (PARTITION BY stem,options) AS appearances
-                FROM questions WHERE course=? AND parent IS NULL AND label=''
+                if safe:
+                    db.execute("INSERT INTO text_only VALUES (?)", (fid,))
+                before = stats["pages"]
+                if ext == ".pdf" and blob.startswith(b"%PDF-"):
+                    old = db.execute(
+                        "SELECT role FROM paper_sources WHERE file_id=?", (previous,)
+                    ).fetchone()
+                    role = papers.detect(
+                        name, parts, paper_source or (old and old[0] == "paper")
+                    )
+                if role:
+                    # Do not pass unredacted pages through the lecture parser,
+                    # even for a moment between import and splitting.
+                    papers.register(db, course, fid, path, role, len(parts))
+                    stats["pages"] += len(parts)
+                else:
+                    _save_pages(
+                        db,
+                        course,
+                        fid,
+                        path,
+                        parts,
+                        template,
+                        cfg,
+                        bank,
+                        rules,
+                        issue,
+                        stats,
+                    )
+                if stats["pages"] == before:
+                    rejected.add(digest)
+                    db.execute("DELETE FROM files WHERE id=?", (fid,))
+                    db.execute("DELETE FROM text_only WHERE file_id=?", (fid,))
+                    continue
+                stats["files"] += 1
+            if paper_source and ext == ".pdf" and not papers.is_answer(db, fid):
+                papers.seal_source(db, fid, "paper")
+                role = "paper"
+            material_tier.record(db, course, fid, rel, role, previous, tier_batch)
+            if previous and previous != fid:
+                stats["updated"] += 1
+            db.execute(
+                """INSERT INTO bindings VALUES(?,?,?,?) ON CONFLICT(root_id,path)
+                        DO UPDATE SET file_id=excluded.file_id,stamp=excluded.stamp""",
+                (rid, rel, fid, stamp),
             )
-            UPDATE questions SET frequency=appearances
-            FROM counts WHERE questions.id=counts.id
-        """,
-            (course,),
-        )
+            if db.execute("DELETE FROM retired_files WHERE id=?", (fid,)).rowcount:
+                db.execute(
+                    """UPDATE page_maps SET applied=0
+                    WHERE page_id IN (SELECT id FROM pages WHERE file_id=?)""",
+                    (fid,),
+                )
+            _relink(db, previous, fid)
+    if stats["questions"] or stats["updated"]:
+        refresh_frequency(db, course)
     return stats
+
+
+def refresh_frequency(db, course):
+    db.execute(
+        """WITH counts AS MATERIALIZED (
+                SELECT id, count(*) OVER (PARTITION BY stem,options) AS appearances
+                FROM active_questions WHERE course=? AND parent IS NULL AND label=''
+            ) UPDATE questions SET frequency=appearances
+            FROM counts WHERE questions.id=counts.id AND frequency!=appearances""",
+        (course,),
+    )

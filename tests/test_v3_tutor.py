@@ -53,10 +53,17 @@ def test_gates_hints_and_reteach(lesson):
         assert state["turns"][-1]["kind"] == "hint"
         assert "reveal" not in str(state) and "将矩形光帆" not in str(state)
         with closing(connect(lesson.path)) as db:
-            assert not db.execute("SELECT 1 FROM available_cards").fetchone()
+            assert not db.execute(
+                "SELECT 1 FROM available_cards WHERE course='Orbit'"
+            ).fetchone()
     third = lesson("reply", message="错")
     with closing(connect(lesson.path)) as db:
-        assert db.execute("SELECT back FROM available_cards").fetchone()[0] == "3"
+        assert (
+            db.execute(
+                "SELECT back FROM available_cards WHERE course='Orbit'"
+            ).fetchone()[0]
+            == "3"
+        )
     assert third["turns"][-3]["kind"] == "reveal"
     assert third["step_name"] == "worked_example" and third["session"]["hint_tier"] == 0
     assert "关键词" in third["turns"][-2]["content"] and "将矩形光帆" not in str(third)
@@ -102,6 +109,25 @@ def test_gates_hints_and_reteach(lesson):
         assert db.execute("SELECT count(*) FROM review_logs").fetchone()[0] == 3
 
 
+def test_copy_offline_prompt_preserves_active_lesson(lesson):
+    lesson("start", id=lesson.cid)
+    lesson("reply", message="无影响")
+    lesson("reply", message="3")
+    lesson("reply", message="先找条件")
+    before = lesson("next")
+    assert before["session"]["current_step"] == 5
+    for _ in range(2):
+        exported = lesson("start", id=lesson.cid, mode="interactive")
+        assert "feynman_gate" in exported["prompt"]
+        assert before["turns"][-1]["content"] in exported["prompt"]
+        restored = service.handle(lesson.path, "tutor_state", "Orbit", id=lesson.cid)
+        for state in (exported, restored):
+            assert state["session"] == before["session"]
+            assert state["turns"] == before["turns"]
+    with closing(connect(lesson.path)) as db:
+        assert db.execute("SELECT count(*) FROM tutor_sessions").fetchone()[0] == 1
+
+
 def test_quick_card_and_check(lesson):
     q = lesson("start", id=lesson.cid, mode="quick_card")
     assert q["session"]["status"] == "completed"
@@ -131,7 +157,9 @@ def test_priority_page_and_distinct_checks_retain_history(lesson):
     lesson("reply", message="先看边长")
     lesson("reply", message="3")
     with closing(connect(lesson.path)) as db:
-        card = db.execute("SELECT * FROM available_cards").fetchone()
+        card = db.execute(
+            "SELECT * FROM available_cards WHERE course='Orbit'"
+        ).fetchone()
         assert card["source_ref"] == "(questions.md p.7)"
     with closing(connect(lesson.path)) as db, db:
         db.execute("UPDATE pages SET anchor='S = width * height' WHERE id=1")
@@ -139,7 +167,9 @@ def test_priority_page_and_distinct_checks_retain_history(lesson):
     lesson("reply", message="输入影响结果")
     lesson("reply", message="150")
     with closing(connect(lesson.path)) as db:
-        cards = db.execute("SELECT * FROM available_cards ORDER BY id").fetchall()
+        cards = db.execute(
+            "SELECT * FROM available_cards WHERE course='Orbit' ORDER BY id"
+        ).fetchall()
         assert len(cards) == 2
         assert dict(cards[0]) == dict(card)
         assert cards[1]["source_ref"] == "(questions.md p.3)"

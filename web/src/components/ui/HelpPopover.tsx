@@ -9,12 +9,14 @@ export function HelpPopover({
   align = 'right',
   className,
   size = 'sm',
+  testId,
 }: {
   title: string;
-  children: React.ReactNode;
+  children: React.ReactNode | ((close: () => void) => React.ReactNode);
   align?: 'left' | 'right';
   className?: string;
-  size?: 'xs' | 'sm';
+  size?: 'xs' | 'compact' | 'sm';
+  testId?: string;
 }) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -41,16 +43,17 @@ export function HelpPopover({
     <div ref={rootRef} className={cn('relative inline-flex', className)}>
       <button
         type="button"
+        data-testid={testId}
         onClick={() => setOpen((v) => !v)}
         aria-label={title}
         aria-expanded={open}
         title={title}
         className={cn(
           'inline-flex items-center justify-center rounded-full border border-[var(--line)] bg-[var(--card)]/75 text-[var(--mute)] hover:border-[var(--accent)] hover:text-[var(--accent)] transition-colors cursor-pointer',
-          size === 'xs' ? 'size-6' : 'size-8',
+          size === 'xs' ? 'size-6' : size === 'compact' ? 'size-7' : 'size-8',
         )}
       >
-        <HelpCircle className={size === 'xs' ? 'size-3.5' : 'size-4'} />
+        <HelpCircle className={size === 'sm' ? 'size-4' : 'size-3.5'} />
       </button>
 
       <AnimatePresence>
@@ -68,7 +71,9 @@ export function HelpPopover({
             )}
           >
             <div className="mb-2 font-semibold text-sm text-[var(--ink)]">{title}</div>
-            <div className="space-y-2 text-[var(--mute)]">{children}</div>
+            <div className="space-y-2 text-[var(--mute)]">
+              {typeof children === 'function' ? children(() => setOpen(false)) : children}
+            </div>
           </motion.div>
         ) : null}
       </AnimatePresence>

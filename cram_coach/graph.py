@@ -24,13 +24,15 @@ def mermaid_label(text):
     )
 
 
-def graph(db, course):
-    outline.index(db, course)
-    rows = db.execute(
-        """SELECT id,chapter,title,stars,mastery,mastery_level,prereqs
+def _rows(db, course):
+    return db.execute(
+        """SELECT id,chapter,title,stars,mastery,mastery_level,prereqs,evergreen
         FROM concepts WHERE course=? AND active ORDER BY id""",
         (course,),
     ).fetchall()
+
+
+def _dependencies(rows):
     deps = {}
     for row in rows:
         parents = json.loads(row["prereqs"])
@@ -39,18 +41,100 @@ def graph(db, course):
         deps[row["id"]] = sorted(set(parents))
     if any(p not in deps for parents in deps.values() for p in parents):
         raise ValueError("Missing prerequisite")
-    TopologicalSorter(deps).prepare()
+    return deps, tuple(TopologicalSorter(deps).static_order())
+
+
+def weak_chains(db, course, rows=None, topology=None):
+    """Project unresolved L2 items onto the active DAG, crossing healthy gaps.
+
+    Keep one longest witness per root and target. A diamond must not multiply
+    missed points. Unknown mastery is not evidence of a weak prerequisite.
+    """
+    counts = dict(
+        db.execute(
+            """SELECT concept_id,sum(count) FROM memories
+        WHERE course=? AND layer='L2' AND mastered=0 AND count>0
+          AND concept_id IS NOT NULL GROUP BY concept_id""",
+            (course,),
+        )
+    )
+    if not counts:
+        return []
+    if rows is None:
+        rows = _rows(db, course)
+    nodes = {r["id"]: r for r in rows}
+    deps, order = topology or _dependencies(rows)
+    origins = {}
+    groups = {}
+    for cid in order:
+        row = nodes[cid]
+        options = origins[cid] = {}
+        for parent in deps[cid]:
+            for root, (distance, _) in origins[parent].items():
+                if root not in options or distance + 1 > options[root][0]:
+                    options[root] = (distance + 1, parent)
+        level = row["mastery_level"]
+        low = level <= 2 if level is not None else row["mastery"] == 1
+        if not options and (cid in counts or low):
+            options[cid] = (0, None)
+        if cid not in counts:
+            continue
+        for root, (distance, _) in options.items():
+            info = groups.setdefault(
+                root,
+                dict(
+                    concept_id=root,
+                    title=nodes[root]["title"],
+                    chapter=nodes[root]["chapter"],
+                    count=0,
+                    affected=0,
+                    depth=-1,
+                    end=cid,
+                ),
+            )
+            info["count"] += counts[cid]
+            info["affected"] += 1
+            if info["depth"] < distance:
+                info.update(depth=distance, end=cid)
+    ranked = sorted(
+        groups.values(),
+        key=lambda w: (-w["affected"], -w["count"], -w["depth"], w["concept_id"]),
+    )
+    for info in ranked:
+        path = []
+        current = info.pop("end")
+        while current is not None:
+            path.append(current)
+            current = origins[current][info["concept_id"]][1]
+        info["path"] = path[::-1]
+        info["titles"] = [nodes[i]["title"] for i in info["path"]]
+    return ranked
+
+
+def graph(db, course):
+    if db.execute(
+        "SELECT 1 FROM courses WHERE name=? AND status='active'", (course,)
+    ).fetchone():
+        outline.index(db, course)
+    rows = _rows(db, course)
+    topology = _dependencies(rows)
+    deps, _ = topology
     sessions = {
         cid: (step, bool(completed))
         for cid, step, completed in db.execute(
-            """SELECT concept_id,current_step,max(status='completed') OVER (PARTITION BY concept_id) FROM tutor_sessions
+            """SELECT concept_id,current_step,max(
+                   status='completed' AND (
+                       json_extract(lesson_json,'$.flow') IS NOT 'problem_first'
+                       OR json_extract(lesson_json,'$.grading.score') IS 100
+                   )
+               ) OVER (PARTITION BY concept_id) FROM tutor_sessions
                WHERE course=? AND mode='interactive' ORDER BY id""",
             (course,),
         )
     }
     due = dict(
         db.execute(
-            """SELECT concept_id,count(*) FROM available_cards
+            """SELECT concept_id,count(*) FROM scheduled_cards
            WHERE course=? AND due_at<=? GROUP BY concept_id""",
             (course, datetime.now(timezone.utc).isoformat()),
         )
@@ -78,6 +162,7 @@ def graph(db, course):
                 chapter=row["chapter"],
                 title=row["title"],
                 stars=row["stars"],
+                evergreen=bool(row["evergreen"]),
                 mastery_level=level,
                 tutor_step=step,
                 tutor_completed=completed,
@@ -94,5 +179,9 @@ def graph(db, course):
         mind.append("## " + markdown(chapter))
         mind.extend("### " + markdown(t) for t in titles)
     return dict(
-        nodes=nodes, edges=edges, mermaid="\n".join(lines), markmap_md="\n".join(mind)
+        nodes=nodes,
+        edges=edges,
+        mermaid="\n".join(lines),
+        markmap_md="\n".join(mind),
+        weak_chains=weak_chains(db, course, rows, topology),
     )

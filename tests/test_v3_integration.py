@@ -45,7 +45,7 @@ def test_atomic_v2_upgrade(tmp_path, monkeypatch):
         }
     for _ in range(2):
         with closing(db.connect(tmp_path)) as conn:
-            assert conn.execute("pragma user_version").fetchone()[0] == 3
+            assert conn.execute("pragma user_version").fetchone()[0] == 5
             assert conn.execute("pragma integrity_check").fetchone()[0] == "ok"
         assert handle(tmp_path, "status", "Cloud")["uncertain"]
         concept = handle(tmp_path, "concept", "Cloud", id=1)
@@ -139,7 +139,12 @@ def test_practice_rescore_is_atomic(tmp_path, orbit):
             tuple(r)
             for r in conn.execute("SELECT rating,timezone,duration_ms FROM review_logs")
         ] == [(3, "UTC", 800)]
-        assert conn.execute("select reps from srs_cards").fetchone()[0] == 1
+        assert (
+            conn.execute("select reps from srs_cards where course='Orbit'").fetchone()[
+                0
+            ]
+            == 1
+        )
 
 
 def test_http_anki_sse_and_graph(tmp_path, orbit):
@@ -161,6 +166,17 @@ def test_http_anki_sse_and_graph(tmp_path, orbit):
             assert post(course="Orbit", action="graph") == orbit("graph")
             course = "光学 + A"
             post(course=course, action="setup")
+            assert post(course="Orbit", action="page", id=1)["id"] == 1
+            for action in ("page", "preview"):
+                for fields, status in (
+                    ({"id": 1}, 404),
+                    ({"id": 99999}, 404),
+                    ({"id": "invalid"}, 400),
+                    ({}, 400),
+                ):
+                    with pytest.raises(HTTPError) as exc:
+                        post(course=course, action=action, **fields)
+                    assert exc.value.code == status
             url = root + "/export/anki/" + quote(course)
             with pytest.raises(HTTPError) as exc:
                 urlopen(url, timeout=5)

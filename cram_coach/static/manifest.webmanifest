@@ -1,0 +1,14 @@
+{
+  "name": "Cram Coach",
+  "short_name": "Cram Coach",
+  "lang": "zh-CN",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#090b10",
+  "background_color": "#090b10",
+  "icons": [
+    { "src": "/favicon.ico", "type": "image/x-icon" },
+    { "src": "/assets/mascot-welcome.webp", "type": "image/webp", "sizes": "512x512" }
+  ]
+}

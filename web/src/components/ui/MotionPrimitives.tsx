@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
   motion,
   motionValue,
@@ -10,6 +10,7 @@ import {
   type Transition,
 } from 'motion/react';
 import { cn } from '@/lib/utils';
+import { createFrameTask, gateCssMotion } from '@/lib/frameClock';
 
 // Ported from motion-primitives (MIT): BorderTrail, ProgressiveBlur, Spotlight, SlidingNumber
 
@@ -25,19 +26,18 @@ export function BorderTrail({
   style?: React.CSSProperties;
 }) {
   const reduced = useReducedMotion();
+  const mask = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (mask.current) return gateCssMotion(mask.current);
+  }, [reduced]);
   if (reduced) return null;
 
-  const defaultTransition: Transition = {
-    repeat: Infinity,
-    duration: 4.5,
-    ease: 'linear',
-  };
-
   return (
-    <div className="pointer-events-none absolute inset-0 rounded-[inherit] border border-transparent [mask-clip:padding-box,border-box] [mask-composite:intersect] [mask-image:linear-gradient(transparent,transparent),linear-gradient(#000,#000)]">
+    <div ref={mask} className="pointer-events-none absolute inset-0 rounded-[inherit] border border-transparent [mask-clip:padding-box,border-box] [mask-composite:intersect] [mask-image:linear-gradient(transparent,transparent),linear-gradient(#000,#000)]">
       <motion.div
         className={cn(
           'absolute aspect-square rounded-full bg-[var(--accent)] opacity-80 blur-[1px]',
+          !transition && 'prism-border-trail',
           className,
         )}
         style={{
@@ -45,8 +45,8 @@ export function BorderTrail({
           offsetPath: `rect(0 auto auto 0 round ${size}px)`,
           ...style,
         }}
-        animate={{ offsetDistance: ['0%', '100%'] }}
-        transition={transition || defaultTransition}
+        animate={transition ? { offsetDistance: ['0%', '100%'] } : undefined}
+        transition={transition}
       />
     </div>
   );
@@ -70,37 +70,17 @@ export function ProgressiveBlur({
   className?: string;
   blurIntensity?: number;
 }) {
-  const layers = Math.max(blurLayers, 2);
-  const segmentSize = 1 / (layers + 1);
-  const angle = GRADIENT_ANGLES[direction];
-
+  // Tint the edge once instead of sampling the scrolling content once per layer.
+  const opacity = Math.min(0.9, Math.max(0, blurIntensity * Math.max(2, blurLayers) / 3));
   return (
-    <div className={cn('pointer-events-none relative', className)} aria-hidden="true">
-      {Array.from({ length: layers }).map((_, index) => {
-        const stops = [
-          index * segmentSize,
-          (index + 1) * segmentSize,
-          (index + 2) * segmentSize,
-          (index + 3) * segmentSize,
-        ].map(
-          (pos, posIndex) =>
-            `rgba(255, 255, 255, ${posIndex === 1 || posIndex === 2 ? 1 : 0}) ${pos * 100}%`,
-        );
-        const gradient = `linear-gradient(${angle}deg, ${stops.join(', ')})`;
-        return (
-          <div
-            key={index}
-            className="pointer-events-none absolute inset-0 rounded-[inherit]"
-            style={{
-              maskImage: gradient,
-              WebkitMaskImage: gradient,
-              backdropFilter: `blur(${index * blurIntensity}px)`,
-              WebkitBackdropFilter: `blur(${index * blurIntensity}px)`,
-            }}
-          />
-        );
-      })}
-    </div>
+    <div
+      className={cn('pointer-events-none relative', className)}
+      aria-hidden="true"
+      style={{
+        background: `linear-gradient(${GRADIENT_ANGLES[direction]}deg, transparent, var(--card))`,
+        opacity,
+      }}
+    />
   );
 }
 
@@ -114,58 +94,59 @@ export function Spotlight({
   springOptions?: SpringOptions;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
-  const [isHovered, setIsHovered] = useState(false);
-  const [parentElement, setParentElement] = useState<HTMLElement | null>(null);
-
   const mouseX = useSpring(0, springOptions);
   const mouseY = useSpring(0, springOptions);
-  const spotlightLeft = useTransform(mouseX, (x) => `${x - size / 2}px`);
-  const spotlightTop = useTransform(mouseY, (y) => `${y - size / 2}px`);
 
   useEffect(() => {
-    const parent = containerRef.current?.parentElement;
-    if (parent) {
-      parent.style.position = 'relative';
-      parent.style.overflow = 'hidden';
-      setParentElement(parent);
-    }
-  }, []);
-
-  const handleMouseMove = useCallback(
-    (event: MouseEvent) => {
-      if (!parentElement) return;
-      const { left, top } = parentElement.getBoundingClientRect();
-      mouseX.set(event.clientX - left);
-      mouseY.set(event.clientY - top);
-    },
-    [mouseX, mouseY, parentElement],
-  );
-
-  useEffect(() => {
-    if (!parentElement) return;
-    const ac = new AbortController();
-    parentElement.addEventListener('mousemove', handleMouseMove, { signal: ac.signal });
-    parentElement.addEventListener('mouseenter', () => setIsHovered(true), { signal: ac.signal });
-    parentElement.addEventListener('mouseleave', () => setIsHovered(false), { signal: ac.signal });
-    return () => ac.abort();
-  }, [parentElement, handleMouseMove]);
+    const el = containerRef.current;
+    const parent = el?.parentElement;
+    if (!el || !parent) return;
+    parent.classList.add('prism-spot-host');
+    let x = 0;
+    let y = 0;
+    let rect: DOMRect;
+    const hide = () => {
+      mouseX.stop();
+      mouseY.stop();
+      el.style.opacity = '';
+    };
+    const task = createFrameTask(parent, () => {
+      el.style.opacity = '0.2';
+      mouseX.set(x - rect.left - size / 2);
+      mouseY.set(y - rect.top - size / 2);
+    }, {
+      measure: () => { rect = parent.getBoundingClientRect(); },
+      suspend: hide,
+    });
+    const move = (event: MouseEvent) => {
+      x = event.clientX;
+      y = event.clientY;
+      task.request();
+    };
+    const leave = () => {
+      task.cancel();
+      hide();
+    };
+    parent.addEventListener('mousemove', move, { passive: true });
+    parent.addEventListener('mouseleave', leave);
+    return () => {
+      task.dispose();
+      hide();
+      parent.classList.remove('prism-spot-host');
+      parent.removeEventListener('mousemove', move);
+      parent.removeEventListener('mouseleave', leave);
+    };
+  }, [mouseX, mouseY, size]);
 
   return (
     <motion.div
+      style={{ width: size, height: size, x: mouseX, y: mouseY }}
       ref={containerRef}
       aria-hidden="true"
       className={cn(
-        'pointer-events-none absolute rounded-full blur-2xl transition-opacity duration-200',
-        isHovered ? 'opacity-20' : 'opacity-0',
+        'prism-spot-light pointer-events-none absolute rounded-full transition-opacity duration-200',
         className,
       )}
-      style={{
-        width: size,
-        height: size,
-        left: spotlightLeft,
-        top: spotlightTop,
-        background: 'radial-gradient(circle at center, var(--accent), transparent 72%)',
-      }}
     />
   );
 }

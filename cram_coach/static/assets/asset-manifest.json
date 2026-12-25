@@ -1,0 +1,224 @@
+{
+  "ambient-aurora-mesh.webp": {
+    "width": 2720,
+    "height": 1530,
+    "bytes": 32356,
+    "sha256": "6f82e5c0a93337c0d21f03587e7797d9e7b940611bcaa42ca660abf05a91deed"
+  },
+  "badge-cybersec-guard.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 22232,
+    "sha256": "875e70e020eadd622eb757c26ab8786c1a25b92d9e3583352e8bad50729d59e9"
+  },
+  "badge-mock-ace.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 36864,
+    "sha256": "3ab2041c69f57598800e9112236340fadbe55e12c0b100524e2caaed65e8ae88"
+  },
+  "badge-redcard-zero.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 28852,
+    "sha256": "8416e03eaed40efa60a0603df97c96b3c3f1a6e0b955864d74d2f30e9cbcbf0b"
+  },
+  "badge-streak-7.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 25874,
+    "sha256": "fe00e9c47b894c65cf7a8e1afccb83c87bc6fc23ab5a67a95a59708270953130"
+  },
+  "badge-t0-100.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 24570,
+    "sha256": "22136607aa1d702ba47f69ad72e8b21457e084dc2835d534a44c81ac9afa28c3"
+  },
+  "cover-cs.webp": {
+    "width": 816,
+    "height": 459,
+    "bytes": 83394,
+    "sha256": "1041269fbd8836461b255eba82eadd73a529db4ca90139832b49a52cacaac641"
+  },
+  "cover-cybersec.webp": {
+    "width": 1280,
+    "height": 800,
+    "bytes": 51470,
+    "sha256": "358d2151b36554d415314727186daa9ae71ac8613d4a45633d4007fcf1c29abc"
+  },
+  "cover-humanities.webp": {
+    "width": 816,
+    "height": 459,
+    "bytes": 87418,
+    "sha256": "8c021908387d4b28a9dc42458050ae7550c674a3473a3c17a6a90ae5a587527e"
+  },
+  "cover-law-econ.webp": {
+    "width": 1280,
+    "height": 800,
+    "bytes": 47650,
+    "sha256": "fdb0248841fc684fed00c6bf5718c0826b905e7fa294028d2943cecb689165cc"
+  },
+  "cover-math-phys.webp": {
+    "width": 1280,
+    "height": 800,
+    "bytes": 53224,
+    "sha256": "5a610bbb0f316de1095c784e1e6f96296d4298e00163d97cb70b2d134beec1d2"
+  },
+  "cover-med-bio.webp": {
+    "width": 1280,
+    "height": 800,
+    "bytes": 53582,
+    "sha256": "9d709f7b6b07e0d79121f153080b292636c3138340cf540acd73d373377f4eb0"
+  },
+  "cover-sprint.webp": {
+    "width": 816,
+    "height": 459,
+    "bytes": 82308,
+    "sha256": "e587a65b1b92d0da53d47b27ffad64ac9a524ad03065355ef7cf570968816057"
+  },
+  "cover-stem.webp": {
+    "width": 816,
+    "height": 459,
+    "bytes": 81068,
+    "sha256": "333091cd8c3481196ffc2285c6df94b10a2ebbb31dba571f47066f64955b9101"
+  },
+  "empty-desk.webp": {
+    "width": 1280,
+    "height": 800,
+    "bytes": 44708,
+    "sha256": "6f0509c3943c908162159e91086f5fdb0214375af6c74a2ec18831a974ccd0c1"
+  },
+  "empty-redcard-clear.webp": {
+    "width": 1280,
+    "height": 800,
+    "bytes": 32584,
+    "sha256": "f619bfa77a33bff4fc29fd09b4de68d82125a2ccc4a8ac112c3a8dd818cbae52"
+  },
+  "empty-search.webp": {
+    "width": 1280,
+    "height": 800,
+    "bytes": 47182,
+    "sha256": "68aed2a36d6ac9d30bbb076bfddc83ecbccbda9603313a18114d3a3adea28436"
+  },
+  "hero-dark.webp": {
+    "width": 1600,
+    "height": 900,
+    "bytes": 64516,
+    "sha256": "a324c9a4973abdd7b483d48c0b38cdfee6050ecd16b4c0b01bcf04beda7ad98e"
+  },
+  "hero-light.webp": {
+    "width": 1600,
+    "height": 900,
+    "bytes": 66054,
+    "sha256": "545ccb286d02135327ab0a33a72478d9b0243a8dc3d3a703a912539364f90b80"
+  },
+  "lens-analogical.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 32838,
+    "sha256": "380f9c63991f13163b36ae6de4e37f827fcc9dc82b5570f6bfc99325eb6d4cf7"
+  },
+  "lens-edge-case.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 17600,
+    "sha256": "46e927dacb7ea573cb118870003be40367d0238a8bda4c3e36db10e05469679d"
+  },
+  "lens-exam-setter.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 32054,
+    "sha256": "d4a7be4d312c8eed160878bc633ff824e6787762f1123a0a0d075fc308aab553"
+  },
+  "lens-feynman.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 30080,
+    "sha256": "3e9042958a81ab7c7a9563819e0a3d4b8769fcc0e9bb187a88d6c07a0eb59fdd"
+  },
+  "lens-first-principles.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 21692,
+    "sha256": "9a145a104a502307a5a9f1f125c628f56655efbbd9f839aa5ece2018f428ecfa"
+  },
+  "lens-memory-palace.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 30976,
+    "sha256": "11ca4763a317d54994b7fe9b85b5a7dd4fc1ef9d4151d9cd21fd0bddfc24befb"
+  },
+  "lens-red-team.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 24038,
+    "sha256": "b60169894d95d83fa9a73b81b47556447b16ece76cc726b427d0a0d4d07cb873"
+  },
+  "lens-reverse-engineer.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 30210,
+    "sha256": "353ea9d4e900389c6055a19f93c51a81d9ffe2904e071c59fbf725c0b8009678"
+  },
+  "lens-root-cause.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 38182,
+    "sha256": "ee16505e083b1e2987b1ebca4197987e8d3e61e9afdfb66fc3aeaaed1653f993"
+  },
+  "lens-socratic.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 34920,
+    "sha256": "ed6c577cfb2006fa2d6be34af65c9910056a77eaea5db6c15d31a7226b08660b"
+  },
+  "mascot-alert.webp": {
+    "width": 256,
+    "height": 256,
+    "bytes": 24202,
+    "sha256": "068c09a8a5c7cd839ab8d321e07242625dff7a029c0832797b4bfd4c5421a68f"
+  },
+  "mascot-cheer.webp": {
+    "width": 256,
+    "height": 256,
+    "bytes": 29552,
+    "sha256": "a69d2602839c1ec4c9eefb0bbfd2dfa84124c35278b9184120353461ba5daba5"
+  },
+  "mascot-focus.webp": {
+    "width": 256,
+    "height": 256,
+    "bytes": 16408,
+    "sha256": "5a7245c498a5dd5c648275026e1dad973d82bc209f412e19dceb7eeee61b0675"
+  },
+  "mascot-thinking.webp": {
+    "width": 256,
+    "height": 256,
+    "bytes": 14642,
+    "sha256": "0181fe7c6b4d19ca529b200e426c4e1d6d1dceee11c9e993a9f286abee1ea835"
+  },
+  "mascot-welcome.webp": {
+    "width": 512,
+    "height": 512,
+    "bytes": 16674,
+    "sha256": "7196a201c1108d8611e3684264dba691288216df89b0a370d02904bc9dbd2c4c"
+  },
+  "onboarding-1-import.webp": {
+    "width": 1280,
+    "height": 800,
+    "bytes": 44090,
+    "sha256": "44b526d087261b8b124b1748b93d758b444b30c9bd9254ff22a3f5999dd92f89"
+  },
+  "onboarding-2-t0.webp": {
+    "width": 1280,
+    "height": 800,
+    "bytes": 45136,
+    "sha256": "ab8341c158ced8c3ec9c4c914ba97deb9ef54048c56dd98849e60965b8f7e442"
+  },
+  "onboarding-3-cli.webp": {
+    "width": 1280,
+    "height": 800,
+    "bytes": 41410,
+    "sha256": "d2e1f412df9b1189b21da556b3de1a207cc5fe571aa962ee726144667fef4035"
+  }
+}

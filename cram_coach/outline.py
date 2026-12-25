@@ -12,7 +12,7 @@ def index(db, course):
         """
         SELECT p.id, f.path, p.filename, p.title, p.anchor,
         (SELECT count(*) FROM questions q WHERE q.page_id=p.id AND q.label='') n
-        FROM pages p LEFT JOIN files f ON f.id=p.file_id
+        FROM active_pages p LEFT JOIN files f ON f.id=p.file_id
         WHERE p.course=? AND NOT EXISTS (
           SELECT 1 FROM concept_pages m JOIN concepts c ON c.id=m.concept_id
           WHERE m.page_id=p.id AND c.active=1)
@@ -24,7 +24,7 @@ def index(db, course):
     groups = {
         (r["chapter"], r["title"]): r["id"]
         for r in db.execute(
-            "SELECT * FROM concepts WHERE course=? AND active=1 AND origin='source'",
+            "SELECT * FROM concepts WHERE course=? AND active=1 AND origin='source' AND NOT locked",
             (course,),
         )
     }
@@ -48,7 +48,7 @@ def index(db, course):
         "SELECT 1 FROM concepts WHERE course=? AND active AND stars=3", (course,)
     ).fetchone():
         db.execute(
-            "UPDATE concepts SET stars=3 WHERE id=(SELECT min(id) FROM concepts WHERE course=? AND active)",
+            "UPDATE concepts SET stars=3 WHERE id=(SELECT min(id) FROM concepts WHERE course=? AND active AND NOT locked)",
             (course,),
         )
 
@@ -130,7 +130,7 @@ def overview(db, course, plan=False, offset=0):
         SELECT c.*,count(q.id) question_count,EXISTS(
           SELECT 1 FROM concept_notes WHERE concept_id=c.id AND card IS NOT NULL) has_card FROM concepts c
         JOIN concept_pages m ON m.concept_id=c.id
-        LEFT JOIN questions q ON q.page_id=m.page_id AND q.course=c.course AND q.parent IS NULL
+        LEFT JOIN active_questions q ON q.page_id=m.page_id AND q.course=c.course AND q.parent IS NULL
           AND (q.concept_id IS NULL OR q.concept_id=c.id)
         WHERE c.course=? AND c.active GROUP BY c.id""",
         (course,),
@@ -145,15 +145,6 @@ def overview(db, course, plan=False, offset=0):
         plan=timeline(days, hours, offset) if plan else [],
         plan_more=bool(plan and days and days > offset + 366),
     )
-
-
-def summaries(db, course):
-    rows = db.execute(
-        """SELECT id,filename,num,substr(title,1,240) title,substr(anchor,1,240) anchor,
-                     substr(trim(coalesce(body,'')),1,200) summary FROM pages WHERE course=? ORDER BY id""",
-        (course,),
-    )
-    return [{**p, "summary": p["summary"].split("\n\n", 1)[0]} for p in rows]
 
 
 def _sources(db, course):
@@ -245,11 +236,34 @@ def replace(db, course, nodes, allowed):
         names.add(n["title"])
     previous = _sources(db, course)
     old = {}
+    deps_by_id = {}
     for r in db.execute("SELECT * FROM concepts WHERE course=? AND active", (course,)):
         old[(r["chapter"], r["title"])] = r["id"]
-    db.execute("UPDATE concepts SET active=0 WHERE course=?", (course,))
+        deps_by_id[r["id"]] = json.loads(r["prereqs"])
+    protected = {
+        r[0]
+        for r in db.execute(
+            "SELECT id FROM concepts WHERE course=? AND active AND locked", (course,)
+        )
+    }
+    # The complete dependency chain of a hand-edited topic must stay usable.
+    pending = list(protected)
+    while pending:
+        for parent in deps_by_id[pending.pop()]:
+            if parent not in protected:
+                protected.add(parent)
+                pending.append(parent)
+    reserved = {pid for cid in protected for pid in previous.get(cid, ())}
+    db.executemany(
+        "UPDATE concepts SET active=0 WHERE id=?",
+        [(cid,) for cid in deps_by_id.keys() - protected],
+    )
     ids = {}
     for n in nodes:
+        if reserved:
+            n["pages"] = [p for p in n["pages"] if p not in reserved]
+            if not n["pages"]:
+                continue
         key = n["chapter"], n["title"]
         cid = old.get(key)
         # Never silently move a saved card to different source material.
@@ -257,13 +271,13 @@ def replace(db, course, nodes, allowed):
             cid = None
         if cid is None:
             cid = db.execute(
-                "INSERT INTO concepts(course,chapter,title,stars,origin) VALUES(?,?,?,?,'model')",
-                (course, *key, n["stars"]),
+                "INSERT INTO concepts(course,chapter,title,stars,origin,section) VALUES(?,?,?,?,'model',?)",
+                (course, *key, n["stars"], n.get("section", n["chapter"])),
             ).lastrowid
         else:
             db.execute(
-                "UPDATE concepts SET active=1,stars=?,origin='model' WHERE id=?",
-                (n["stars"], cid),
+                "UPDATE concepts SET active=1,stars=?,origin='model',section=? WHERE id=?",
+                (n["stars"], n.get("section", n["chapter"]), cid),
             )
             db.execute("DELETE FROM concept_pages WHERE concept_id=?", (cid,))
         ids[n["title"]] = cid
@@ -272,9 +286,11 @@ def replace(db, course, nodes, allowed):
             ((cid, p, i) for i, p in enumerate(dict.fromkeys(n["pages"]))),
         )
     for n in nodes:
+        if n["title"] not in ids:
+            continue
         if any(not isinstance(k, str) or k not in names for k in n["prereqs"]):
             raise ValueError("Missing prerequisite")
-        deps = list(dict.fromkeys(ids[k] for k in n["prereqs"]))
+        deps = list(dict.fromkeys(ids[k] for k in n["prereqs"] if k in ids))
         db.execute(
             "UPDATE concepts SET prereqs=? WHERE id=?",
             (json.dumps(deps), ids[n["title"]]),

@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from hashlib import sha256
 from html import escape
 from io import BytesIO
+import json
 from itertools import count
 from math import tanh
 import sqlite3
@@ -15,7 +16,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fsrs import Card, Rating, Scheduler, State
 from tzlocal import get_localzone_name
 
-from . import engine, outline
+from . import drill_filters, engine, mastery, media, memory, outline
 
 ACTIONS = {"flashcards", "review_queue", "review", "mistake_radar"}
 MISTAKE_TAGS = {
@@ -36,6 +37,24 @@ RATINGS = (
     Rating.Easy,
 )
 SCHEDULER = Scheduler(enable_fuzzing=False)
+EVERGREEN = Scheduler(desired_retention=0.80, enable_fuzzing=False)
+_EVERGREEN = """(c.evergreen OR EXISTS(SELECT 1 FROM concepts n
+    WHERE n.id=c.concept_id AND n.course=c.course AND n.evergreen))"""
+RETENTION = {"T0": 0.94, "T1": 0.88, "T2": 0.83}
+SCHEDULERS = {
+    tier: Scheduler(desired_retention=value, enable_fuzzing=False)
+    for tier, value in RETENTION.items()
+}
+
+# Question cards inherit their own file, never a different page sharing the topic.
+# Concept-only cards use the most authoritative active source for that concept.
+_TIER = """CASE WHEN c.question_id IS NOT NULL THEN (
+    SELECT ft.tier FROM questions q JOIN pages p ON p.id=q.page_id
+    JOIN file_tiers ft ON ft.file_id=p.file_id AND ft.course=c.course
+    WHERE q.id=c.question_id AND q.course=c.course)
+    ELSE (SELECT min(ft.tier) FROM concept_pages cp JOIN active_pages p ON p.id=cp.page_id
+    JOIN file_tiers ft ON ft.file_id=p.file_id AND ft.course=c.course
+    WHERE cp.concept_id=c.concept_id AND p.course=c.course) END"""
 
 SCHEMA = """
 CREATE TABLE srs_cards(
@@ -59,6 +78,35 @@ CREATE INDEX srs_history ON review_logs(card_id,id);
 """
 
 
+def set_evergreen(db, course, args):
+    flag = args.get("evergreen")
+    if type(flag) is not bool or ("card_id" in args) == ("concept_id" in args):
+        raise ValueError("Expected evergreen and exactly one card or concept")
+    key, table = (
+        ("card_id", "srs_cards") if "card_id" in args else ("concept_id", "concepts")
+    )
+    target = args[key]
+    if type(target) is not int or not 0 < target < 2**63:
+        raise ValueError("Invalid id")
+    if not db.execute(
+        f"UPDATE {table} SET evergreen=? WHERE course=? AND id=?",
+        (flag, course, target),
+    ).rowcount:
+        raise LookupError("Unknown target")
+    return {"ok": True, key: target, "evergreen": flag}
+
+
+def _scheduler(row):
+    return EVERGREEN if row["evergreen"] else SCHEDULERS.get(row["tier"], SCHEDULER)
+
+
+def _public_card(db, course, row):
+    card = dict(row, media=media.for_card(db, course, row["id"]))
+    card["evergreen"] = bool(card.pop("effective_evergreen"))
+    card["desired_retention"] = _scheduler(card).desired_retention
+    return card
+
+
 def _exam(db, course):
     row = db.execute("SELECT exam FROM courses WHERE name=?", (course,)).fetchone()
     if not row:
@@ -66,7 +114,7 @@ def _exam(db, course):
     return date.fromisoformat(row[0]) if row[0] else None
 
 
-def _due(card, exam, zone, flagged=False):
+def _due(card, exam, zone, flagged=False, tier=None):
     """Keep raw FSRS intervals intact for subsequent changes of exam date."""
     start = card.last_review or card.due
     due = start if flagged else card.due
@@ -76,23 +124,34 @@ def _due(card, exam, zone, flagged=False):
         remaining = (cutoff - start).total_seconds() * 0.9
         if remaining > 0:
             seconds = (due - start).total_seconds()
+            if tier == "T0" and cutoff - start <= timedelta(hours=72):
+                seconds *= 0.5
             due = start + timedelta(seconds=remaining * tanh(seconds / remaining))
         due = min(due, cutoff - timedelta(microseconds=1))
     return due.isoformat()
 
 
+_PRIORITY = """EXISTS(
+    SELECT 1 FROM mock_items dispute WHERE dispute.dispute_priority_log_id=(
+        SELECT max(id) FROM review_logs WHERE card_id=c.id))"""
+
+
 def reschedule(db, course):
     exam = _exam(db, course)
     cards = db.execute(
-        """
-        SELECT c.id,c.fsrs_state_json,l.timezone,l.flagged FROM srs_cards c
+        f"""
+        SELECT c.id,c.fsrs_state_json,l.timezone,l.flagged OR {_PRIORITY}, {_TIER} FROM srs_cards c
         LEFT JOIN review_logs l ON l.id=(SELECT max(id) FROM review_logs WHERE card_id=c.id)
         WHERE c.course=?""",
         (course,),
     ).fetchall()
-    for cid, raw, zone, flagged in cards:
+    for cid, raw, zone, flagged, tier in cards:
         due = _due(
-            Card.from_json(raw), exam, ZoneInfo(zone or get_localzone_name()), flagged
+            Card.from_json(raw),
+            exam,
+            ZoneInfo(zone or get_localzone_name()),
+            flagged,
+            tier,
         )
         db.execute("UPDATE srs_cards SET due_at=? WHERE id=?", (due, cid))
 
@@ -102,11 +161,12 @@ def _get(db, course, card_id, *, visible=False):
         raise ValueError("Invalid card id")
     table = "available_cards" if visible else "srs_cards"
     row = db.execute(
-        f"SELECT * FROM {table} WHERE course=? AND id=?", (course, card_id)
+        f"SELECT c.*, {_TIER} tier, {_EVERGREEN} effective_evergreen FROM {table} c WHERE c.course=? AND c.id=?",
+        (course, card_id),
     ).fetchone()
     if not row:
         raise LookupError("Unknown card")
-    return dict(row)
+    return _public_card(db, course, row)
 
 
 def _ensure(db, course, concept, question, kind, front, back, source):
@@ -116,7 +176,7 @@ def _ensure(db, course, concept, question, kind, front, back, source):
         AND (card_type!='check' OR front=?)""",
         (course, concept or 0, question or 0, kind, front),
     ).fetchone()
-    if existing:
+    if existing and kind != "vision":
         db.execute(
             "UPDATE srs_cards SET front=?,back=?,source_ref=? WHERE id=?",
             (front, back, source, existing[0]),
@@ -160,6 +220,7 @@ def _answer(
     duration_ms=0,
     flagged=False,
     attempt_id=None,
+    reviewed_at=None,
 ):
     if type(mastery_level) is not int or not 0 <= mastery_level <= 5:
         raise ValueError("Expected mastery_level 0..5")
@@ -185,7 +246,7 @@ def _answer(
         mistake_tag = ("no_idea", "wrong_method", "guessed")[mastery_level]
     rating = RATINGS[mastery_level]
     cid = row["id"]
-    now_ms = int(datetime.now(UTC).timestamp() * 1000)
+    now_ms = int((reviewed_at or datetime.now(UTC)).timestamp() * 1000)
     correcting = (
         attempt_id is not None
         and db.execute(
@@ -214,6 +275,34 @@ def _answer(
     ).fetchone()
     if not entry:
         raise ValueError("Practice card changed")
+    if (
+        reviewed_at
+        and db.execute(
+            "SELECT 1 FROM review_logs WHERE card_id=? AND review_time_ms>? LIMIT 1",
+            (cid, now_ms),
+        ).fetchone()
+    ):
+        correcting = True
+    return _rescore(db, course, row, entry, correcting)
+
+
+def correct_mock_review(db, course, log_id, level, tag, flagged):
+    """Replace precisely one mock result without creating a second FSRS event."""
+    entry = db.execute(
+        """UPDATE review_logs SET rating=?,mastery_level=?,mistake_tag=?,flagged=?
+           WHERE id=? AND EXISTS(
+             SELECT 1 FROM mock_items i JOIN mock_exams e ON e.id=i.exam_id
+             WHERE i.review_log_id=review_logs.id AND e.course=? AND e.status='submitted')
+           RETURNING *""",
+        (RATINGS[level].value, level, tag or None, flagged, log_id, course),
+    ).fetchone()
+    if not entry:
+        raise LookupError("Unknown exam review")
+    return _rescore(db, course, _get(db, course, entry["card_id"]), entry, True)
+
+
+def _rescore(db, course, row, entry, correcting):
+    cid = row["id"]
     card = Card.from_json(row["fsrs_state_json"])
     reps, lapses = row["reps"], row["lapses"]
     # Editing confidence replaces an earlier rating. Only replay that card, and
@@ -222,30 +311,54 @@ def _answer(
         card = Card(card_id=cid, due=datetime.fromisoformat(row["created_at"]))
         reps = lapses = 0
         history = db.execute(
-            "SELECT * FROM review_logs WHERE card_id=? ORDER BY id", (cid,)
+            "SELECT * FROM review_logs WHERE card_id=? ORDER BY review_time_ms,id",
+            (cid,),
         ).fetchall()
     else:
         history = [entry]
+    scheduler = _scheduler(row)
     for log in history:
         state = card.state.value if reps else 0
         if state != log["state"]:
             db.execute("UPDATE review_logs SET state=? WHERE id=?", (state, log["id"]))
         rating = Rating(log["rating"])
         when = datetime.fromtimestamp(log["review_time_ms"] / 1000, UTC)
-        card, _ = SCHEDULER.review_card(card, rating, when, log["duration_ms"])
+        card, _ = scheduler.review_card(card, rating, when, log["duration_ms"])
         reps += 1
         lapses += int(state == State.Review.value and rating == Rating.Again)
     latest = history[-1]
-    due = _due(card, _exam(db, course), ZoneInfo(latest["timezone"]), latest["flagged"])
+    priority = (
+        correcting
+        and db.execute(
+            "SELECT 1 FROM mock_items WHERE dispute_priority_log_id=?", (latest["id"],)
+        ).fetchone()
+    )
+    due = _due(
+        card,
+        _exam(db, course),
+        ZoneInfo(latest["timezone"]),
+        latest["flagged"] or priority,
+        row["tier"],
+    )
     db.execute(
         """UPDATE srs_cards SET fsrs_state_json=?,due_at=?,stability=?,difficulty=?,
         reps=?,lapses=? WHERE id=?""",
         (card.to_json(), due, card.stability, card.difficulty, reps, lapses, cid),
     )
-    db.execute(
-        "UPDATE concepts SET mastery_level=? WHERE id=? AND course=? AND active",
-        (latest["mastery_level"], row["concept_id"], course),
-    )
+    # A later review of a different card may now own this concept's rating.
+    if (
+        not correcting
+        or not db.execute(
+            """SELECT 1 FROM review_logs l JOIN srs_cards c ON c.id=l.card_id
+           WHERE c.course=? AND c.concept_id=? AND l.id>? LIMIT 1""",
+            (course, row["concept_id"], latest["id"]),
+        ).fetchone()
+    ):
+        db.execute(
+            "UPDATE concepts SET mastery_level=? WHERE id=? AND course=? AND active",
+            (latest["mastery_level"], row["concept_id"], course),
+        )
+    memory.review(db, course, entry["id"])
     return _get(db, course, cid)
 
 
@@ -296,7 +409,7 @@ def record(
     else:
         topic = db.execute(
             """SELECT c.title,p.filename,p.num,p.anchor,p.body FROM concepts c
-            LEFT JOIN concept_pages m ON m.concept_id=c.id LEFT JOIN pages p ON p.id=m.page_id
+            LEFT JOIN concept_pages m ON m.concept_id=c.id LEFT JOIN active_pages p ON p.id=m.page_id
             WHERE c.course=? AND c.active AND c.id=? ORDER BY m.position LIMIT 1""",
             (course, concept_id),
         ).fetchone()
@@ -324,11 +437,12 @@ def _flashcards(db, course):
       SELECT c.id,c.chapter,c.title,p.filename,p.num,p.anchor,substr(p.body,1,500) body,
         s.id AS existing_id,s.card_type, q.stem,q.analysis
       FROM concepts c
-      JOIN pages p ON p.id=(SELECT m.page_id FROM concept_pages m
+      JOIN active_pages p ON p.id=(SELECT m.page_id FROM concept_pages m JOIN active_pages a ON a.id=m.page_id
         WHERE m.concept_id=c.id ORDER BY m.position,m.page_id LIMIT 1) AND p.course=c.course
       LEFT JOIN srs_cards s ON s.course=c.course AND s.concept_id=c.id
         AND s.card_type IN ('reasoning','transfer')
-      LEFT JOIN questions q ON q.id=(SELECT id FROM questions WHERE page_id=p.id AND course=c.course
+      LEFT JOIN active_questions q ON q.id=(SELECT id FROM active_questions WHERE page_id=p.id AND course=c.course
+        AND NOT EXISTS (SELECT 1 FROM paper_sealed x WHERE x.page_id=p.id)
         AND (concept_id IS NULL OR concept_id=c.id) AND label='' AND analysis!=''
         ORDER BY frequency DESC,id LIMIT 1)
       WHERE c.course=? AND c.active
@@ -428,6 +542,35 @@ def _radar(db, course):
     )
 
 
+def due_cards(db, course, now, limit, only_mistakes=False, min_stars=None, cram=False):
+    """Prioritize T0 red cards and unfinished originals before other due work."""
+    ranking = mastery.priority(cram)
+    return db.execute(
+        f"""WITH due AS MATERIALIZED (
+           SELECT c.id, {_TIER} tier FROM scheduled_cards c WHERE c.course=? AND c.due_at<=?
+        )
+        SELECT c.*, ft.tier, {_EVERGREEN} effective_evergreen, {drill_filters.DISPUTED} AS dispute_priority FROM due ft
+        JOIN srs_cards c ON c.id=ft.id
+        LEFT JOIN questions q ON q.id=c.question_id AND q.course=c.course
+        LEFT JOIN t0_mastery tm ON tm.qid=q.id AND tm.course=c.course AND ft.tier='T0'
+        LEFT JOIN review_logs l ON l.id=(SELECT max(id) FROM review_logs WHERE card_id=c.id)
+        WHERE (NOT ? OR ft.tier IS NOT 'T2')
+          AND (NOT ? OR {drill_filters.RED} OR tm.red_card)
+          AND (? IS NULL OR EXISTS(SELECT 1 FROM concepts n
+            WHERE n.id=c.concept_id AND n.course=c.course AND n.active AND n.stars>=?))
+        ORDER BY {ranking},dispute_priority DESC,coalesce(l.flagged,0) DESC,c.due_at,c.id LIMIT ?""",
+        (
+            course,
+            now.isoformat() if isinstance(now, datetime) else now,
+            mastery.outstanding(db, course, cram),
+            only_mistakes,
+            min_stars,
+            min_stars,
+            limit,
+        ),
+    ).fetchall()
+
+
 def dispatch(conn, course, action, data):
     if action == "flashcards":
         return _flashcards(conn, course)
@@ -435,12 +578,23 @@ def dispatch(conn, course, action, data):
         limit = data.get("limit", 100)
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("Expected limit 1..500")
-        cards = conn.execute(
-            """SELECT * FROM available_cards WHERE course=? AND due_at<=?
-            ORDER BY due_at,id LIMIT ?""",
-            (course, datetime.now(UTC).isoformat(), limit),
+        cards = due_cards(
+            conn,
+            course,
+            datetime.now(UTC),
+            limit,
+            *drill_filters.parse(data),
+            cram=mastery.flag(data, "cram_24h_mode"),
         )
-        return {"cards": [dict(r) for r in cards]}
+        return {
+            "cards": [
+                dict(
+                    _public_card(conn, course, r),
+                    dispute_priority=bool(r["dispute_priority"]),
+                )
+                for r in cards
+            ]
+        }
     if action == "review":
         row = _get(conn, course, data.get("card_id"), visible=True)
         options = {
@@ -448,9 +602,23 @@ def dispatch(conn, course, action, data):
             for key in ("mistake_tag", "note", "timezone", "day_start", "duration_ms")
             if key in data
         }
-        return {
-            "card": _answer(conn, course, row, data.get("mastery_level"), **options)
-        }
+        level = data.get("mastery_level")
+        card = _answer(conn, course, row, level, **options)
+        if row["question_id"] and (
+            level <= 2
+            or "closed_book" in data
+            or "peeked_answer" in data
+            or "used_hint" in data
+        ):
+            mastery.record(
+                conn,
+                course,
+                row["question_id"],
+                level >= 3,
+                dict(data, closed_book=data.get("closed_book", False)),
+                kind="review",
+            )
+        return {"card": card}
     if action == "mistake_radar":
         return _radar(conn, course)
     raise ValueError("Unknown SRS action")
@@ -477,11 +645,29 @@ def export_anki(conn, course):
         ],
     )
     deck = genanki.Deck(stable_id("deck"), course)
+    pictures = {}
     for row in conn.execute(
         "SELECT id,front,back,source_ref FROM available_cards WHERE course=? ORDER BY id",
         (course,),
     ):
         fields = [escape(x).replace("\x1f", " ").replace("\n", "<br>") for x in row[1:]]
+        question_image = conn.execute(
+            "SELECT media_id FROM vision_solutions WHERE course=? AND card_id=?",
+            (course, row[0]),
+        ).fetchone()
+        for item in media.for_card(conn, course, row[0]):
+            mid = item["id"]
+            if mid not in pictures:
+                mime, raw = media.read(conn, course, mid)
+                suffix = "png" if mime == "image/png" else "jpg"
+                pictures[mid] = f"coach-{sha256(raw).hexdigest()}.{suffix}"
+            original = conn.execute(
+                """SELECT 1 FROM question_images x JOIN srs_cards s
+                ON s.question_id=x.question_id WHERE s.id=? AND x.media_id=? AND x.kind='question'""",
+                (row[0], mid),
+            ).fetchone()
+            side = 0 if original or (question_image and question_image[0] == mid) else 1
+            fields[side] += f'<br><img src="{pictures[mid]}">'
         guid = genanki.guid_for("cram-coach", course, str(row[0]))
         deck.add_note(genanki.Note(model=model, fields=fields, guid=guid))
     if not deck.notes:
@@ -498,5 +684,9 @@ def export_anki(conn, course):
         )
         db.commit()
         archive.writestr("collection.anki2", db.serialize())
-        archive.writestr("media", "{}")
+        manifest = {}
+        for i, (mid, name) in enumerate(pictures.items()):
+            manifest[str(i)] = name
+            archive.writestr(str(i), media.read(conn, course, mid)[1])
+        archive.writestr("media", json.dumps(manifest))
     return output.getvalue()
