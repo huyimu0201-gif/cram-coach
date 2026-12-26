@@ -23,7 +23,7 @@ import threading
 from time import monotonic
 
 
-_POLICY = ContextVar("retrieval_policy", default=(False, None, False))
+_POLICY = ContextVar("retrieval_policy", default=(False, None, False, None))
 _LOCAL = {}
 _COOLDOWN = {}
 _PROBE = threading.Lock()
@@ -44,12 +44,17 @@ def retrieval_policy(function):
     def guarded(*args, **kwargs):
         bound = parameters.bind_partial(*args, **kwargs).arguments
         options = bound.get("args", bound.get("kwargs", {}))
-        offline, cancel, _ = _POLICY.get()
+        offline, cancel, _, destination = _POLICY.get()
+        # An empty destination keeps interactive searches local. Only the
+        # endpoint displayed when the user opted in may see this request.
+        if destination is None and "embedding_destination" in options:
+            destination = options.get("embedding_destination") or ""
         token = _POLICY.set(
             (
                 offline or bool(options.get("offline")),
                 bound.get("cancel") or cancel,
                 bound.get("action") in ("search", "search_evidence"),
+                destination,
             )
         )
         try:
@@ -336,7 +341,7 @@ def _rank(cache, route, pages, query, cancel, passages):
 
 
 def rank(db, course, query, *, passages=None):
-    offline, cancel, allow_read = _POLICY.get()
+    offline, cancel, allow_read, destination = _POLICY.get()
     if (
         offline
         or (cancel and cancel.is_set())
@@ -351,6 +356,8 @@ def rank(db, course, query, *, passages=None):
         data = Path(database).resolve().parent
         route = _route(data)
         if not route or _COOLDOWN.get(route.namespace, 0) > monotonic():
+            return {}
+        if route.provider == "openai" and destination not in (None, route.url):
             return {}
         pages = _chunks(db, course)
         first = next(pages, None)

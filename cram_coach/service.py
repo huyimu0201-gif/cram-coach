@@ -132,7 +132,12 @@ def handle(data, action, course="", *, _pool=None, **args):
     if action == "settings":
         return providers.settings(data) | {"current_version": __version__}
     if action == "save":
-        saved = providers.save(data, args["values"], api_key=args.get("api_key"))
+        saved = providers.save(
+            data,
+            args["values"],
+            api_key=args.get("api_key"),
+            api_key_url=args.get("api_key_url"),
+        )
         return saved | {"current_version": __version__}
     if action == "doctor":
         return providers.doctor(data=data, **_doctor_options(args))
@@ -267,6 +272,13 @@ def handle(data, action, course="", *, _pool=None, **args):
         from .engine import study
 
         check_course(db, course)
+        if action == "quick_capture":
+            from .capture import save_capture
+
+            db.execute("BEGIN IMMEDIATE")
+            sprint.guard(db, course, action, args)
+            check_course(db, course)
+            return save_capture(db, course, args)
         if action in ("course_status", "evergreen"):
             db.execute("BEGIN IMMEDIATE")
             sprint.guard(db, course, action, args)

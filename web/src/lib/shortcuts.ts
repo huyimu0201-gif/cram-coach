@@ -1,5 +1,5 @@
 export type Shortcut = 'Mod+K' | 'Mod+/' | 'Space' | '[' | ']' | 'Esc'
-  | '1' | '2' | '3' | '4' | 'Alt+1' | 'Alt+2' | 'Alt+3' | 'Alt+4' | 'Alt+5' | 'Alt+6';
+  | '0' | '1' | '2' | '3' | '4' | '5' | 'Alt+1' | 'Alt+2' | 'Alt+3' | 'Alt+4' | 'Alt+5' | 'Alt+6';
 export type ShortcutBindings = Partial<Record<Shortcut, (event: KeyboardEvent) => void | boolean>>;
 
 export function shortcutFor(event: KeyboardEvent): Shortcut | undefined {
@@ -25,7 +25,7 @@ export function shortcutFor(event: KeyboardEvent): Shortcut | undefined {
   }
   if (event.key === ' ') return 'Space';
   if (event.key === 'Escape') return 'Esc';
-  if (/^[1-4]$/.test(event.key) || event.key === '[' || event.key === ']') return event.key as Shortcut;
+  if (/^[0-5]$/.test(event.key) || event.key === '[' || event.key === ']') return event.key as Shortcut;
 }
 
 interface ShortcutBus {

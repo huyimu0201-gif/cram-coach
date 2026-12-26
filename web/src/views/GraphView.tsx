@@ -1,446 +1,225 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import {
-  Background,
-  Controls,
-  Handle,
-  Position,
-  ReactFlow,
-  type Edge,
-  type Node,
-  type NodeProps,
-} from '@xyflow/react';
-import {
-  ChevronDown,
-  ChevronRight,
-  GitBranch,
-  Loader2,
-  Network,
-  Star,
-} from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { Background, Controls, Handle, Position, ReactFlow, type Edge, type Node, type NodeProps } from '@xyflow/react';
+import { ArrowRight, ChevronRight, ChevronDown, Copy, Search, Star } from 'lucide-react';
 import { apiPost } from '@/lib/api';
 import { warmOverlay } from '@/lib/overlayModules';
 import { useWorkspace } from '@/lib/workspaceStore';
-import type { GraphNodeData, GraphResponse, Lang } from '@/lib/types';
-import { cn } from '@/lib/utils';
+import type { GraphNodeData, GraphResponse, Lang, WeakChain } from '@/lib/types';
 import { StrictMermaidDiagram } from '@/components/ui/StrictMermaidDiagram';
-import {
-  AnimatedCircularProgressBar,
-  AnimatedGroup,
-  BlurFade,
-  DirectionAwareTabs,
-} from '@/components/ui/MagicPrimitives';
 import { toast } from '@/components/ui/sonner';
+import '@/styles/graph.css';
 
-const STATUS_STYLE: Record<
-  GraphNodeData['status'],
-  { border: string; bg: string; badge: string; zh: string; en: string }
-> = {
-  unstarted: {
-    border: 'border-[var(--line-strong)]',
-    bg: 'bg-[var(--card)]',
-    badge: 'bg-[var(--side)] text-[var(--mute)]',
-    zh: '未开始',
-    en: 'New',
-  },
-  learning: {
-    border: 'border-[var(--accent)]',
-    bg: 'bg-[var(--tint)]/45',
-    badge: 'bg-[var(--tint)] text-[var(--accent)]',
-    zh: '学习中',
-    en: 'Learning',
-  },
-  weak: {
-    border: 'border-[var(--danger)]',
-    bg: 'bg-[var(--danger-tint)]/55',
-    badge: 'bg-[var(--danger-tint)] text-[var(--danger)]',
-    zh: '薄弱',
-    en: 'Weak',
-  },
-  mastered: {
-    border: 'border-[var(--good)]',
-    bg: 'bg-[var(--good-tint)]/55',
-    badge: 'bg-[var(--good-tint)] text-[var(--good)]',
-    zh: '已掌握',
-    en: 'Mastered',
-  },
+const modes = [
+  ['dag', '先修关系', 'Prerequisites'],
+  ['paths', '薄弱路径', 'Weak links'],
+  ['mindmap', '章节思维导图', 'Chapter map'],
+  ['mermaid', 'Mermaid', 'Mermaid'],
+] as const;
+const labels = {
+  unstarted: ['未开始', 'New'], learning: ['学习中', 'Learning'], weak: ['薄弱', 'Weak'], mastered: ['已掌握', 'Mastered'],
 };
+type FlowNode = Node<{ item: GraphNodeData; zh: boolean }, 'concept'>;
+type Open = (id: number) => void;
 
-type ConceptFlowNode = Node<{ item: GraphNodeData; lang: Lang }, 'concept'>;
-
-function ConceptNodeCard({ data }: NodeProps<ConceptFlowNode>) {
-  const { item, lang } = data;
-  const st = STATUS_STYLE[item.status] ?? STATUS_STYLE.unstarted;
-
-  return (
-    <div
-      data-testid={`graph-node-${item.id}`}
-      className={cn(
-        'w-56 rounded-2xl border-2 px-3.5 py-2.5 shadow-sm transition-transform hover:scale-[1.02] cursor-pointer',
-        st.border,
-        st.bg,
-      )}
-    >
-      <Handle type="target" position={Position.Top} className="!size-2 !bg-[var(--accent)]" />
-      <div className="flex items-center justify-between gap-2 text-[10px]">
-        <span className={cn('rounded-full px-2 py-0.5 font-semibold', st.badge)}>
-          {lang === 'zh' ? st.zh : st.en}
-        </span>
-        <span className="inline-flex items-center gap-1">
-          {item.fsrs_due_count > 0 ? (
-            <span className="cc-badge-warn rounded-full px-1.5 py-0.5 font-mono text-[10px] font-bold">
-              FSRS {item.fsrs_due_count}
-            </span>
-          ) : null}
-          <span className="inline-flex items-center text-[var(--warn)]">
-            <Star className="size-3 fill-current mr-0.5" />
-            {item.stars}
-          </span>
-        </span>
-      </div>
-      <div className="mt-1.5 flex items-center gap-1">
-        <span className="truncate text-xs font-bold text-[var(--ink)]">{item.title}</span>
-        {item.evergreen ? (
-          <Star className="size-3 shrink-0 fill-current text-[var(--warn)]" aria-label="Evergreen" />
-        ) : null}
-      </div>
-      <div className="mt-1 flex items-center justify-between text-[10px] text-[var(--mute)]">
-        <span className="truncate max-w-[120px]">{item.chapter}</span>
-        <span className="font-mono">
-          {item.tutor_completed
-            ? '✓ 5/5'
-            : item.tutor_step > 0
-              ? `Step ${item.tutor_step}/5`
-              : '0/5'}
-        </span>
-      </div>
-      <Handle type="source" position={Position.Bottom} className="!size-2 !bg-[var(--accent)]" />
+function ConceptNode({ data }: NodeProps<FlowNode>) {
+  const { item, zh } = data;
+  return <div data-testid={'graph-node-' + item.id} className="nw-flow-node" data-status={item.status} title={item.title}>
+    <Handle type="target" position={Position.Top} />
+    <div>
+      <span className="nw-state" data-state={item.status}>{labels[item.status]?.[zh ? 0 : 1]}</span>
+      {item.fsrs_due_count > 0 && <span>{zh ? '到期 ' : 'Due '}{item.fsrs_due_count}</span>}
+      <span><Star fill={item.evergreen ? 'currentColor' : 'none'} /> {item.stars}</span>
     </div>
-  );
+    <strong>{item.title}</strong>
+    <div><small>{item.chapter}</small>
+      <span>{item.tutor_completed ? (zh ? '精讲通过' : 'Lesson done') : (zh ? '掌握 ' : 'Mastery ') + item.mastery_level + '/5'}</span>
+    </div>
+    <Handle type="source" position={Position.Bottom} />
+  </div>;
 }
+const nodeTypes = { concept: ConceptNode };
 
-const NODE_TYPES = { concept: ConceptNodeCard };
-
-interface MindmapTree {
-  root: string;
-  chapters: Array<{ title: string; items: string[] }>;
-}
-
-function unescapeMarkmapText(raw: string): string {
-  return raw.replace(/\\([\\`*_{}[\]()#+\-.!~|=<>])/g, '$1');
-}
-
-function parseMarkmapMd(md: string): MindmapTree {
-  const lines = String(md || '').split('\n');
-  let root = 'Course';
-  const chapters: Array<{ title: string; items: string[] }> = [];
-  let current: { title: string; items: string[] } | null = null;
-
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('### ')) {
-      if (!current) {
-        current = { title: 'General', items: [] };
-        chapters.push(current);
-      }
-      current.items.push(unescapeMarkmapText(trimmed.slice(4)));
-    } else if (trimmed.startsWith('## ')) {
-      current = { title: unescapeMarkmapText(trimmed.slice(3)), items: [] };
-      chapters.push(current);
-    } else if (trimmed.startsWith('# ')) {
-      root = unescapeMarkmapText(trimmed.slice(2));
+// Compute levels once. Iterate by cursor rather than shifting an array on every node.
+function layout(graph: GraphResponse, zh: boolean) {
+  const children = new Map<number, number[]>();
+  const incoming = new Map<number, number>();
+  for (const node of graph.nodes) {
+    children.set(node.id, []);
+    incoming.set(node.id, 0);
+  }
+  for (const edge of graph.edges) {
+    children.get(edge.source)?.push(edge.target);
+    incoming.set(edge.target, (incoming.get(edge.target) ?? 0) + 1);
+  }
+  const order = graph.nodes.filter(node => !incoming.get(node.id)).map(node => node.id);
+  const ranks = new Map<number, number>();
+  for (let i = 0; i < order.length; i++) {
+    const source = order[i];
+    for (const id of children.get(source) ?? []) {
+      ranks.set(id, Math.max(ranks.get(id) ?? 0, (ranks.get(source) ?? 0) + 1));
+      incoming.set(id, (incoming.get(id) ?? 1) - 1);
+      if (incoming.get(id) === 0) order.push(id);
     }
   }
-  return { root, chapters };
+  const levels = new Map<number, GraphNodeData[]>();
+  for (const node of graph.nodes) {
+    const rank = ranks.get(node.id) ?? 0;
+    if (!levels.has(rank)) levels.set(rank, []);
+    levels.get(rank)!.push(node);
+  }
+  const nodes: FlowNode[] = [];
+  let top = 0;
+  for (const [, items] of [...levels.entries()].sort(([a], [b]) => a - b)) {
+    const columns = graph.edges.length ? items.length : Math.min(items.length, Math.max(2, Math.ceil(Math.sqrt(items.length))));
+    items.forEach((item, i) => {
+      nodes.push({
+        id: String(item.id), type: 'concept', data: { item, zh }, ariaLabel: item.title,
+        position: { x: ((i % columns) - (columns - 1) / 2) * 276, y: top + Math.floor(i / columns) * 160 },
+      });
+    });
+    top += Math.ceil(items.length / columns) * 174;
+  }
+  const edges: Edge[] = graph.edges.map(e => ({
+    id: 'e-' + e.source + '-' + e.target, source: String(e.source), target: String(e.target), animated: false, className: 'cc-flow-edge',
+  }));
+  return { nodes, edges };
 }
 
-export function GraphView({
-  course,
-  dataVersion = 0,
-  onSelectConceptForTutor: _onSelectConceptForTutor,
-  lang,
-}: {
-  course: string;
-  dataVersion?: number;
-  onSelectConceptForTutor: (conceptId: number) => void;
-  lang: Lang;
+function MapView({ graph, zh, open }: { graph: GraphResponse; zh: boolean; open: Open }) {
+  const { nodes, edges } = useMemo(() => layout(graph, zh), [graph, zh]);
+  const [term, setTerm] = useState('');
+  const [limit, setLimit] = useState(40);
+  const matches = graph.nodes.filter(item => (item.title + ' ' + item.chapter).toLowerCase().includes(term.trim().toLowerCase()));
+  return <div className="nw-graph-grid">
+    <div data-testid="graph-dag-canvas" className="nw-sheet nw-graph-map" onKeyDown={e => {
+      if (!(e.target instanceof Element) || !['Enter', ' '].includes(e.key)) return;
+      const node = e.target.closest<HTMLElement>('.react-flow__node');
+      if (node?.dataset.id) { e.preventDefault(); open(+node.dataset.id); }
+    }}>
+      <ReactFlow nodes={nodes} edges={edges} nodeTypes={nodeTypes} fitView minZoom={.08} maxZoom={2.5}
+        fitViewOptions={{ padding: .22, maxZoom: 1.24 }} onNodeClick={(_, n) => open(Number(n.id))}
+        nodesDraggable={false} nodesConnectable={false} deleteKeyCode={null} edgesFocusable={false}
+        onNodeMouseEnter={() => warmOverlay('nodeDigest')} onlyRenderVisibleElements={nodes.length > 80}
+        proOptions={{ hideAttribution: true }}>
+        <Background gap={24} size={1} color="var(--line)" />
+        <Controls showInteractive={false} fitViewOptions={{ padding: .22, maxZoom: 1.24 }} />
+      </ReactFlow>
+    </div>
+    <section className="nw-sheet nw-graph-index">
+      <label><Search /><input type="search" data-testid="graph-filter" placeholder={zh ? '查找考点或章节' : 'Find topic or chapter'}
+        aria-label={zh ? '查找考点或章节' : 'Find topic or chapter'} value={term} onChange={e => { setTerm(e.target.value); setLimit(40); }} /></label>
+      <div>
+        {matches.slice(0, limit).map(n => <button key={n.id} onClick={() => open(n.id)} data-testid="graph-topic">
+          <span><b>{n.title}</b><small>{n.chapter}</small></span>
+          <span className="nw-state" data-state={n.status}>{labels[n.status]?.[zh ? 0 : 1]}</span>
+        </button>)}
+        {!matches.length && <p className="nw-blank">{zh ? '未找到相关考点' : 'No matching topics'}</p>}
+        {matches.length > limit && <button className="nw-btn quiet" onClick={() => setLimit(n => n + 40)}>{zh ? '查看更多' : 'More'}</button>}
+      </div>
+      <p>{zh ? '点击考点看精华，带星标的考点保留长期复习。' : 'Open a topic for its digest. Filled stars mark long-term review.'}</p>
+    </section>
+  </div>;
+}
+
+function WeakPaths({ rows, open, onLearn, zh, archived }: {
+  rows: WeakChain[]; open: Open; onLearn: Open; zh: boolean; archived: boolean;
+}) {
+  const [limit, setLimit] = useState(20);
+  return <section className="nw-sheet nw-paths" data-testid="graph-path-list">
+    {!rows.length ? <p className="nw-blank">{zh ? '目前没有薄弱路径。练习后会在这里汇总失误与受影响的考点。'
+      : 'No weak paths yet. Come back after practice to see mistakes and their effects.'}</p> : <>
+      <p>{zh ? '先看影响较多考点的起点。路径中的每个考点都可以打开，同一次失误可能有多项记录，汇总已去重。'
+        : 'Start with the most connected weak point. Open any topic in a path. Totals account for overlapping signals.'}</p>
+      {rows.slice(0, limit).map(chain => <article key={chain.concept_id} data-testid="weak-path">
+        <header><div><h2>{chain.title}</h2><span>
+          {zh ? '累计 ' + chain.count + ' 次 · 影响 ' + chain.affected + ' 个考点' : chain.count + ' signals · ' + chain.affected + ' topics affected'}
+        </span></div>
+        {!archived && <button className="nw-btn" onClick={() => onLearn(chain.concept_id)}>{zh ? '从这里补起' : 'Start here'}<ArrowRight /></button>}</header>
+        <ol>{chain.path.map((id, i) =>
+          <li key={id}>{i > 0 && <ChevronRight />}<button onClick={() => open(id)}>{chain.titles[i]}</button></li>)}</ol>
+        <p>{[
+          [zh ? '学情记忆' : 'Memory', chain.memory_count], [zh ? 'T0 红牌' : 'T0 red', chain.t0_red],
+          [zh ? '复习红牌' : 'Review red', chain.review_red], [zh ? 'FSRS 遗忘' : 'Lapses', chain.fsrs_lapses],
+        ].filter(([, n]) => !!n).map(([label, n]) => label + ' ' + n).join(' · ')}</p>
+      </article>)}
+      {rows.length > limit && <button className="nw-btn" onClick={() => setLimit(n => n + 20)}>{zh ? '更多路径' : 'More paths'}</button>}
+    </>}
+  </section>;
+}
+
+function Chapters({ graph, course, open, zh }: { graph: GraphResponse; course: string; open: Open; zh: boolean }) {
+  const chapters = useMemo(() => {
+    const groups = new Map<string, GraphNodeData[]>();
+    for (const node of graph.nodes) {
+      if (!groups.has(node.chapter)) groups.set(node.chapter, []);
+      groups.get(node.chapter)!.push(node);
+    }
+    return [...groups];
+  }, [graph]);
+  return <section data-testid="graph-mindmap-canvas" className="nw-sheet nw-chapters">
+    <header><h2>{course}</h2>
+      <button className="nw-btn" onClick={async () => {
+        try { await navigator.clipboard.writeText(graph.markmap_md); toast.success(zh ? '已复制章节 Markdown' : 'Chapter Markdown copied'); }
+        catch { toast.error(zh ? '无法写入剪贴板' : 'Clipboard unavailable'); }
+      }}><Copy />Markdown</button>
+    </header>
+    <div>
+      {chapters.map(([title, children]) => <details key={title} open>
+        <summary><ChevronDown />{title || (zh ? '其他' : 'Other')} <small>{children.length}</small></summary>
+        <div>{children.map(n => <button key={n.id} className="nw-state" data-state={n.status} onClick={() => open(n.id)}>
+          {n.title}{!!n.fsrs_due_count && ' · ' + n.fsrs_due_count}
+        </button>)}</div>
+      </details>)}
+    </div>
+  </section>;
+}
+
+export function GraphView({ course, dataVersion = 0, onSelectConceptForTutor, lang, archived }: {
+  course: string; dataVersion?: number; onSelectConceptForTutor: Open; lang: Lang; archived: boolean;
 }) {
   const ui = useWorkspace();
-  const [graph, setGraph] = useState<GraphResponse | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [tab, setTab] = useState<'dag' | 'mermaid' | 'mindmap'>('dag');
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-
-  const openNodeDigest = (conceptId: number) => {
+  const zh = lang === 'zh';
+  const [graph, setGraph] = useState<GraphResponse>();
+  const [failed, setFailed] = useState(false);
+  const [retry, setRetry] = useState(0);
+  const [tab, setTab] = useState<typeof modes[number][0]>('dag');
+  const open = (conceptId: number) => {
     warmOverlay('nodeDigest');
-    ui.nodeDigestTarget.set({ course, conceptId });
+    const evergreen = !!graph?.nodes.find(n => n.id === conceptId)?.evergreen;
+    ui.panel.set({ kind: 'nodeDigest', course, conceptId, evergreen });
   };
-
-  const loadGraph = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await apiPost<GraphResponse>('graph', { course }, setGraph);
-      setGraph(res);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [course]);
-
-  // P1-04: Refresh graph automatically whenever dataVersion bumps after ingest/sync/index/paper_split/concept_edit
   useEffect(() => {
-    loadGraph();
-  }, [loadGraph, dataVersion]);
-
-  const { flowNodes, flowEdges } = useMemo(() => {
-    if (!graph) return { flowNodes: [] as ConceptFlowNode[], flowEdges: [] as Edge[] };
-    const inDeg = new Map<number, number>();
-    const adj = new Map<number, number[]>();
-    for (const n of graph.nodes) {
-      inDeg.set(n.id, 0);
-      adj.set(n.id, []);
-    }
-    for (const e of graph.edges) {
-      adj.get(e.source)?.push(e.target);
-      inDeg.set(e.target, (inDeg.get(e.target) ?? 0) + 1);
-    }
-    const level = new Map<number, number>();
-    const queue: number[] = [];
-    for (const n of graph.nodes) {
-      if ((inDeg.get(n.id) ?? 0) === 0) {
-        queue.push(n.id);
-        level.set(n.id, 0);
-      }
-    }
-    while (queue.length > 0) {
-      const u = queue.shift()!;
-      const lu = level.get(u) ?? 0;
-      for (const v of adj.get(u) ?? []) {
-        level.set(v, Math.max(level.get(v) ?? 0, lu + 1));
-        const nextDeg = (inDeg.get(v) ?? 1) - 1;
-        inDeg.set(v, nextDeg);
-        if (nextDeg === 0) queue.push(v);
-      }
-    }
-
-    const byLevel = new Map<number, GraphNodeData[]>();
-    for (const n of graph.nodes) {
-      const lv = level.get(n.id) ?? 0;
-      const arr = byLevel.get(lv) ?? [];
-      arr.push(n);
-      byLevel.set(lv, arr);
-    }
-
-    const nodes: ConceptFlowNode[] = [];
-    for (const [lv, list] of byLevel.entries()) {
-      const totalWidth = list.length * 260;
-      list.forEach((item, idx) => {
-        nodes.push({
-          id: String(item.id),
-          type: 'concept',
-          position: { x: idx * 260 - totalWidth / 2 + 130, y: lv * 145 + 30 },
-          data: { item, lang },
-        });
-      });
-    }
-
-    const edges: Edge[] = graph.edges.map((e) => ({
-      id: `e-${e.source}-${e.target}`,
-      source: String(e.source),
-      target: String(e.target),
-      animated: true,
-      className: 'cc-flow-edge',
-    }));
-
-    return { flowNodes: nodes, flowEdges: edges };
-  }, [graph, lang]);
-
-  const mindmapTree = useMemo(() => parseMarkmapMd(graph?.markmap_md ?? ''), [graph]);
-
-  const findConceptIdByTitle = (title: string): number | null => {
-    const match = graph?.nodes.find((n) => n.title === title);
-    return match ? match.id : null;
-  };
-
-  const graphStats = useMemo(() => {
-    const nodes = graph?.nodes ?? [];
-    const total = nodes.length;
-    const mastered = nodes.filter((n) => n.status === 'mastered').length;
-    const weak = nodes.filter((n) => n.status === 'weak').length;
-    const due = nodes.reduce((sum, n) => sum + (n.fsrs_due_count ?? 0), 0);
-    return { total, mastered, weak, due };
-  }, [graph]);
-
-  return (
-    <div className="mx-auto max-w-[1380px] overflow-x-clip px-3 pb-10 pt-20 max-xl:pt-28 sm:px-6 space-y-4">
-      <BlurFade className="flex flex-wrap items-center justify-between gap-3">
-        <DirectionAwareTabs
-          layoutGroupId="graph-view-tabs"
-          value={tab}
-          onValueChange={setTab}
-          tabs={[
-            {
-              id: 'dag',
-              label: lang === 'zh' ? '先修依赖图' : 'Prerequisite Graph',
-              icon: <Network className="size-3.5" />,
-              testId: 'graph-tab-dag',
-            },
-            {
-              id: 'mermaid',
-              label: lang === 'zh' ? '严格 Mermaid' : 'Strict Mermaid',
-              icon: <GitBranch className="size-3.5" />,
-              testId: 'graph-tab-mermaid',
-            },
-            {
-              id: 'mindmap',
-              label: lang === 'zh' ? '章节思维导图' : 'Mindmap',
-              icon: <GitBranch className="size-3.5" />,
-              testId: 'graph-tab-mindmap',
-            },
-          ]}
-        />
-
-        <div className="flex flex-wrap items-center gap-2.5 text-[11px] text-[var(--mute)]">
-          {graphStats.total > 0 ? (
-            <div className="flex items-center gap-2 rounded-2xl border border-[var(--line)] bg-[var(--card)]/85 px-2.5 py-1">
-              <AnimatedCircularProgressBar
-                value={graphStats.mastered}
-                max={graphStats.total}
-                size="sm"
-                tone={graphStats.weak > 0 ? 'warn' : 'good'}
-              />
-              <div className="leading-tight">
-                <div className="font-semibold text-[var(--ink)]">
-                  {lang === 'zh'
-                    ? `已掌握 ${graphStats.mastered}/${graphStats.total}`
-                    : `${graphStats.mastered}/${graphStats.total} mastered`}
-                </div>
-                <div className="text-[10px] text-[var(--mute)]">
-                  {lang === 'zh'
-                    ? `薄弱 ${graphStats.weak} · 待审 ${graphStats.due}`
-                    : `Weak ${graphStats.weak} · Due ${graphStats.due}`}
-                </div>
-              </div>
-            </div>
-          ) : null}
-          <div className="flex flex-wrap items-center gap-1.5">
-            {(Object.keys(STATUS_STYLE) as Array<GraphNodeData['status']>).map((k) => (
-              <span
-                key={k}
-                className={cn('inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 font-medium', STATUS_STYLE[k].badge)}
-              >
-                {lang === 'zh' ? STATUS_STYLE[k].zh : STATUS_STYLE[k].en}
-              </span>
-            ))}
-          </div>
-        </div>
-      </BlurFade>
-
-      {loading ? (
-        <div className="surface-card flex h-[520px] items-center justify-center rounded-2xl text-[var(--mute)]">
-          <Loader2 className="size-5 animate-spin mr-2" />
-          <span className="text-sm">{lang === 'zh' ? '正在生成知识图谱...' : 'Building graph...'}</span>
-        </div>
-      ) : tab === 'dag' ? (
-        <div
-          data-testid="graph-dag-canvas"
-          className="surface-card h-[560px] w-full overflow-hidden rounded-2xl"
-        >
-          <ReactFlow
-            nodes={flowNodes}
-            edges={flowEdges}
-            nodeTypes={NODE_TYPES}
-            fitView
-            fitViewOptions={{ padding: 0.28 }}
-            onNodeClick={(_, node) => {
-              const id = Number(node.id);
-              if (!Number.isNaN(id)) openNodeDigest(id);
-            }}
-            onNodeMouseEnter={() => warmOverlay('nodeDigest')}
-            proOptions={{ hideAttribution: true }}
-          >
-            <Background gap={22} size={1} color="var(--line)" />
-            <Controls showInteractive={false} />
-          </ReactFlow>
-        </div>
-      ) : tab === 'mermaid' ? (
-        <div className="surface-card min-h-[520px] rounded-2xl p-5">
-          <StrictMermaidDiagram
-            source={graph?.mermaid ?? ''}
-            onNodeClick={openNodeDigest}
-            lang={lang}
-          />
-        </div>
-      ) : (
-        <BlurFade
-          className="surface-card min-h-[520px] rounded-2xl p-6 overflow-x-auto"
-        >
-          <div data-testid="graph-mindmap-canvas" className="flex flex-col lg:flex-row lg:items-center gap-8 min-w-[300px]">
-            <div className="shrink-0 rounded-2xl border-2 border-[var(--accent)] bg-[var(--tint)] px-5 py-3 text-base font-bold text-[var(--accent)] shadow-xs w-fit">
-              {mindmapTree.root}
-            </div>
-
-            <AnimatedGroup preset="blur-slide" className="flex-1 space-y-5 border-l-2 border-[var(--line-strong)] pl-6">
-              {mindmapTree.chapters.map((ch) => {
-                const isCollapsed = Boolean(collapsed[ch.title]);
-                return (
-                  <div key={ch.title} className="relative space-y-2.5">
-                    <div className="absolute -left-6 top-4 h-0.5 w-6 bg-[var(--line-strong)]" aria-hidden="true" />
-                    <button
-                      type="button"
-                      onClick={() => setCollapsed((prev) => ({ ...prev, [ch.title]: !prev[ch.title] }))}
-                      className="inline-flex items-center gap-2 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3.5 py-2 text-sm font-semibold text-[var(--ink)] hover:border-[var(--accent)] cursor-pointer"
-                    >
-                      {isCollapsed ? (
-                        <ChevronRight className="size-4 text-[var(--mute)]" />
-                      ) : (
-                        <ChevronDown className="size-4 text-[var(--accent)]" />
-                      )}
-                      <span>{ch.title}</span>
-                      <span className="rounded-full bg-[var(--side)] px-2 py-0.5 font-mono text-[11px] text-[var(--mute)]">
-                        {ch.items.length}
-                      </span>
-                    </button>
-
-                    {!isCollapsed ? (
-                      <div className="ml-5 flex flex-wrap gap-2 border-l border-[var(--line)] pl-4">
-                        {ch.items.map((title, idx) => {
-                          const cid = findConceptIdByTitle(title);
-                          const nodeInfo = graph?.nodes.find((n) => n.id === cid);
-                          const st = nodeInfo ? STATUS_STYLE[nodeInfo.status] : STATUS_STYLE.unstarted;
-                          return (
-                            <button
-                              key={`${ch.title}-${idx}`}
-                              type="button"
-                              disabled={cid === null}
-                              onMouseEnter={() => warmOverlay('nodeDigest')}
-                              onClick={() => {
-                                if (cid !== null) openNodeDigest(cid);
-                              }}
-                              className={cn(
-                                'inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium transition-all cursor-pointer hover:scale-[1.02] disabled:cursor-default',
-                                st.border,
-                                st.bg,
-                              )}
-                            >
-                              <span className="text-[var(--ink)]">{title}</span>
-                              {nodeInfo?.fsrs_due_count ? (
-                                <span className="cc-badge-warn rounded-full px-1.5 py-0.2 font-mono text-[10px]">
-                                  {nodeInfo.fsrs_due_count}
-                                </span>
-                              ) : null}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ) : null}
-                  </div>
-                );
-              })}
-            </AnimatedGroup>
-          </div>
-        </BlurFade>
-      )}
-    </div>
-  );
+    let current = true;
+    const apply = (result: GraphResponse) => { if (current) setGraph(result); };
+    setFailed(false);
+    apiPost<GraphResponse>('graph', { course }, apply).then(apply).catch(() => { if (current) setFailed(true); });
+    return () => { current = false; };
+  }, [course, dataVersion, retry]);
+  const total = graph?.nodes.length ?? 0;
+  return <div className="nw-page nw-graph" data-testid="graph-view">
+    <header className="nw-heading">
+      <h1>{zh ? '知识图谱' : 'Knowledge graph'}</h1>
+      <div className="nw-segment" role="group" aria-label={zh ? '图谱视图' : 'Graph view'}>
+        {modes.map(([id, cn, en]) => <button key={id} aria-pressed={tab === id}
+          data-testid={'graph-tab-' + id} onClick={() => setTab(id)}>{zh ? cn : en}
+          {id === 'paths' && !!graph?.weak_chains?.length && ' · ' + graph.weak_chains.length}
+        </button>)}
+      </div>
+    </header>
+    {failed ? <div className="nw-blank" role="alert">
+      <p>{zh ? '图谱暂时无法加载' : 'Could not load graph'}</p>
+      <button className="nw-btn" onClick={() => setRetry(n => n + 1)}>{zh ? '重试' : 'Retry'}</button>
+    </div> : !graph ? <p role="status" className="nw-loading">{zh ? '读取考点…' : 'Loading…'}</p> :
+    !total ? <p className="nw-sheet nw-blank">{zh ? '还没有考点。在分步精讲中完成本地分章后再打开图谱。' : 'No topics. Build an outline in Tutor first.'}</p> : <>
+      <div className="nw-graph-stats">
+        {(Object.keys(labels) as GraphNodeData['status'][]).map(k => <span key={k} className="nw-state" data-state={k}>
+          {labels[k][zh ? 0 : 1]} {graph.nodes.filter(n => n.status === k).length}</span>)}
+        <span>{zh ? '到期 ' : 'Due '}{graph.nodes.reduce((sum, node) => sum + node.fsrs_due_count, 0)}</span>
+      </div>
+      {tab === 'dag' && <MapView graph={graph} zh={zh} open={open} />}
+      {tab === 'paths' && <WeakPaths rows={graph.weak_chains ?? []} open={open} zh={zh} archived={archived} onLearn={onSelectConceptForTutor} />}
+      {tab === 'mindmap' && <Chapters graph={graph} course={course} open={open} zh={zh} />}
+      {tab === 'mermaid' && <div className="nw-sheet nw-mermaid"><StrictMermaidDiagram source={graph.mermaid} onNodeClick={open} lang={lang} /></div>}
+    </>}
+  </div>;
 }

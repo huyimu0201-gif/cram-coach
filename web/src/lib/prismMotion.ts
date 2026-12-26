@@ -1,4 +1,4 @@
-/* Cram Coach v4 · Second-Order Damped Spring Motion Engine & Hibernation Controller
+/* NaiWa Coach v4 · Second-Order Damped Spring Motion Engine & Hibernation Controller
  * Adapted from Conductor prism-motion.js — strictly CSP-compliant (CSSOM setProperty only).
  */
 

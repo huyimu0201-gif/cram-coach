@@ -28,6 +28,9 @@ export interface NodeDigestDrawerProps {
   conceptId: number | null;
   onClose: () => void;
   onJumpToTutor: (conceptId: number) => void;
+  initialEvergreen: boolean;
+  archived: boolean;
+  onChanged: () => void;
   lang: Lang;
 }
 
@@ -41,6 +44,7 @@ export function NodeDigestDrawer({
   conceptId,
   onClose,
   onJumpToTutor,
+  initialEvergreen, archived, onChanged,
   lang,
 }: NodeDigestDrawerProps) {
   const { study } = useWorkspace();
@@ -49,23 +53,23 @@ export function NodeDigestDrawer({
   const [summarizing, setSummarizing] = useState(false);
   const [conversationOpen, setConversationOpen] = useState(false);
   const [revealedQids, setRevealedQids] = useState<Record<number, boolean>>({});
-  const [evergreen, setEvergreen] = useState(false);
+  const [evergreen, setEvergreen] = useState(initialEvergreen);
   const [evergreenBusy, setEvergreenBusy] = useState(false);
 
   useEffect(() => {
     if (!open || !course || conceptId === null) return;
     setConversationOpen(false);
     setRevealedQids({});
-    setEvergreen(false);
+    setEvergreen(initialEvergreen);
     setLoading(true);
     study
       .refreshNodeDigest(course, conceptId)
       .catch((err) => toast.error(friendlyError(err).message))
       .finally(() => setLoading(false));
-  }, [open, course, conceptId, study]);
+  }, [open, course, conceptId, study, initialEvergreen]);
 
   const handleSummarize = async () => {
-    if (!course || conceptId === null) return;
+    if (!course || conceptId === null || archived) return;
     setSummarizing(true);
     try {
       await study.summarizeNodeDigest(course, conceptId);
@@ -79,14 +83,15 @@ export function NodeDigestDrawer({
   };
 
   const handleToggleEvergreen = async () => {
-    if (!course || conceptId === null) return;
+    if (!course || conceptId === null || archived) return;
     setEvergreenBusy(true);
     try {
       const next = !evergreen;
       await study.setEvergreen(course, { concept_id: conceptId }, next);
       setEvergreen(next);
+      onChanged();
       playSound('snap');
-      toast.success(next ? (lang === 'zh' ? '已加常青星标（保留率 0.80）' : 'Marked evergreen') : lang === 'zh' ? '已取消常青星标' : 'Unmarked evergreen');
+      toast.success(next ? (lang === 'zh' ? '已设为长期复习（目标留存率 80%）' : 'Marked evergreen') : lang === 'zh' ? '已取消长期复习星标' : 'Unmarked evergreen');
     } catch (err) {
       toast.error(friendlyError(err).message);
     } finally {
@@ -108,22 +113,25 @@ export function NodeDigestDrawer({
       {/* Header */}
       <div className="flex items-start justify-between gap-3 border-b border-[var(--line)] px-5 py-3.5">
         <div className="min-w-0 flex-1">
-          <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--accent)]">
-            {lang === 'zh' ? '节点学习精华卡' : 'Node Study Digest'}
+          <div className="text-xs font-semibold uppercase tracking-wider text-[var(--accent)]">
+            {lang === 'zh' ? '考点精华' : 'Node Study Digest'}
           </div>
           <h2 className="mt-0.5 truncate text-base font-bold text-[var(--ink)]">
             {active?.title ?? (lang === 'zh' ? '正在载入节点...' : 'Loading node...')}
           </h2>
         </div>
         <div className="flex items-center gap-1.5 shrink-0">
-          {conceptId !== null ? (
+          {conceptId !== null && !archived ? (
             <button
               type="button"
+              aria-pressed={evergreen}
+              data-testid="digest-evergreen"
+              aria-label={lang === 'zh' ? '长期复习星标' : 'Evergreen'}
               disabled={evergreenBusy}
               onClick={handleToggleEvergreen}
-              title={lang === 'zh' ? '常青星标（长期 0.80 保留率）' : 'Evergreen star'}
+              title={lang === 'zh' ? '长期复习星标（目标留存率 80%）' : 'Evergreen star'}
               className={cn(
-                'inline-flex size-8 items-center justify-center rounded-xl border cursor-pointer disabled:opacity-50',
+                'inline-flex size-10 items-center justify-center rounded-xl border cursor-pointer disabled:opacity-50',
                 evergreen
                   ? 'cc-tier-t0 border-transparent'
                   : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)] hover:text-[var(--warn)]',
@@ -136,7 +144,7 @@ export function NodeDigestDrawer({
             type="button"
             onClick={onClose}
             aria-label={lang === 'zh' ? '关闭节点精华' : 'Close node digest'}
-            className="inline-flex size-8 items-center justify-center rounded-xl text-[var(--mute)] hover:bg-[var(--side)] cursor-pointer"
+            className="inline-flex size-10 items-center justify-center rounded-xl text-[var(--mute)] hover:bg-[var(--side)] cursor-pointer"
           >
             <X className="size-4" />
           </button>
@@ -144,7 +152,7 @@ export function NodeDigestDrawer({
       </div>
 
       {/* Body */}
-      <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs cc-reading-prose">
+      <div className="flex-1 overflow-y-auto p-5 space-y-4 text-sm cc-reading-prose">
         {loading && !active ? (
           <div className="flex items-center justify-center py-16 text-[var(--mute)]">
             <Loader2 className="size-5 animate-spin mr-2" />
@@ -162,20 +170,20 @@ export function NodeDigestDrawer({
                 <button
                   type="button"
                   data-testid="node-digest-summarize-btn"
-                  disabled={summarizing || active.conversation.rounds === 0}
+                  disabled={archived || summarizing || active.conversation.rounds === 0 || !!active.summary.length}
                   onClick={handleSummarize}
                   title={
                     active.conversation.rounds === 0
                       ? lang === 'zh' ? '暂无历史讨论可浓缩' : 'No conversation to summarize'
                       : undefined
                   }
-                  className="inline-flex items-center gap-1 rounded-xl bg-[var(--solid)] px-3 py-1 text-[11px] font-semibold text-[var(--solid-ink)] hover:brightness-110 cursor-pointer disabled:opacity-45"
+                  className="inline-flex items-center gap-1 rounded-xl bg-[var(--solid)] px-3 py-1 text-[13px] font-semibold text-[var(--solid-ink)] hover:brightness-110 cursor-pointer disabled:opacity-45"
                 >
                   {summarizing ? <Loader2 className="size-3 animate-spin" /> : <Sparkles className="size-3" />}
                   <span>
                     {active.summary.length > 0
                       ? lang === 'zh' ? '已生成要点' : 'Summarized'
-                      : lang === 'zh' ? 'AI 一键浓缩 3 句要点' : 'AI Summarize (3 lines)'}
+                      : lang === 'zh' ? '用模型提炼要点' : 'AI Summarize (3 lines)'}
                   </span>
                 </button>
               </div>
@@ -186,7 +194,7 @@ export function NodeDigestDrawer({
                   ))}
                 </ol>
               ) : (
-                <p className="text-[11px] text-[var(--mute)]">
+                <p className="text-[13px] text-[var(--mute)]">
                   {active.conversation.rounds > 0
                     ? lang === 'zh'
                       ? '点击右上按钮，让已配置的推理模型将完整讨论浓缩为 3 句高频考前要点（仅显式点击时调用）。'
@@ -204,7 +212,7 @@ export function NodeDigestDrawer({
                 {lang === 'zh' ? '核心结论' : 'Core Definition'}
               </div>
               <div className="cc-reading-column">
-                <StreamMarkdown content={active.core} lang={lang} className="text-xs leading-relaxed" />
+                <StreamMarkdown content={active.core} lang={lang} className="text-sm leading-relaxed" />
               </div>
             </section>
 
@@ -230,7 +238,7 @@ export function NodeDigestDrawer({
                 <div className="space-y-1.5">
                   {active.red_cards.map((q) => (
                     <div key={`red-${q.qid}`} className="rounded-xl border border-[var(--danger)]/25 bg-[var(--card)]/90 p-2.5 space-y-1">
-                      <div className="flex items-center justify-between gap-2 text-[10px]">
+                      <div className="flex items-center justify-between gap-2 text-xs">
                         <span className="font-mono font-bold text-[var(--danger)]">Q#{q.qid}</span>
                         {q.mistake_tag ? (
                           <span className="cc-badge-warn rounded-full px-1.5 py-0.2 font-semibold">
@@ -252,7 +260,7 @@ export function NodeDigestDrawer({
                   <span className="font-bold text-[var(--ink)]">
                     {lang === 'zh' ? `关联 T0 原题 (${active.t0_questions.length})` : `T0 Questions (${active.t0_questions.length})`}
                   </span>
-                  <span className="text-[10px] text-[var(--mute)]">
+                  <span className="text-xs text-[var(--mute)]">
                     {lang === 'zh' ? '默认隐藏答案，先回忆再核对' : 'Tap to reveal'}
                   </span>
                 </div>
@@ -268,14 +276,14 @@ export function NodeDigestDrawer({
                           <button
                             type="button"
                             onClick={() => setRevealedQids((prev) => ({ ...prev, [q.qid]: !prev[q.qid] }))}
-                            className="text-[10px] font-semibold text-[var(--accent)] hover:underline cursor-pointer"
+                            className="text-xs font-semibold text-[var(--accent)] hover:underline cursor-pointer"
                           >
                             {shown ? (lang === 'zh' ? '收起答案' : 'Hide') : lang === 'zh' ? '展开参考答案' : 'Reveal'}
                           </button>
                         </div>
                         <div className="text-[var(--ink)] leading-relaxed">{q.stem}</div>
                         {shown ? (
-                          <div className="rounded-lg border border-[var(--good)]/35 bg-[var(--good-tint)]/45 p-2.5 text-[11px] space-y-1">
+                          <div className="rounded-lg border border-[var(--good)]/35 bg-[var(--good-tint)]/45 p-2.5 text-[13px] space-y-1">
                             <div className="font-semibold text-[var(--good)]">{q.answer || '—'}</div>
                             {q.analysis ? <div className="text-[var(--ink)]">{q.analysis}</div> : null}
                           </div>
@@ -302,8 +310,8 @@ export function NodeDigestDrawer({
                         size="sm"
                       />
                       <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="font-mono text-[10px] font-semibold text-[var(--accent)]">{l.lens_id}</div>
-                        <p className="text-[11px] text-[var(--ink)] leading-relaxed line-clamp-4">{l.summary}</p>
+                        <div className="font-mono text-xs font-semibold text-[var(--accent)]">{l.lens_id}</div>
+                        <p className="text-[13px] text-[var(--ink)] leading-relaxed line-clamp-4">{l.summary}</p>
                       </div>
                     </div>
                   ))}
@@ -318,7 +326,7 @@ export function NodeDigestDrawer({
                 data-testid="node-digest-conversation-toggle"
                 aria-expanded={conversationOpen}
                 onClick={() => setConversationOpen((v) => !v)}
-                className="flex w-full items-center justify-between rounded-xl border border-[var(--line)] bg-[var(--paper)]/70 px-3.5 py-2.5 text-xs font-semibold text-[var(--mute)] hover:border-[var(--accent)] hover:text-[var(--ink)] cursor-pointer"
+                className="flex w-full items-center justify-between rounded-xl border border-[var(--line)] bg-[var(--paper)]/70 px-3.5 py-2.5 text-sm font-semibold text-[var(--mute)] hover:border-[var(--accent)] hover:text-[var(--ink)] cursor-pointer"
               >
                 <span className="inline-flex items-center gap-1.5">
                   <MessageSquare className="size-3.5" />
@@ -338,7 +346,7 @@ export function NodeDigestDrawer({
               {conversationOpen ? (
                 <div className="mt-2.5 space-y-2">
                   {active.conversation.messages.length === 0 ? (
-                    <div className="py-4 text-center text-[11px] text-[var(--mute)]">
+                    <div className="py-4 text-center text-[13px] text-[var(--mute)]">
                       {lang === 'zh' ? '暂无原始对话记录' : 'No raw messages yet'}
                     </div>
                   ) : (
@@ -346,13 +354,13 @@ export function NodeDigestDrawer({
                       <div
                         key={idx}
                         className={cn(
-                          'rounded-xl px-3 py-2 text-[11px] leading-relaxed',
+                          'rounded-xl px-3 py-2 text-[13px] leading-relaxed',
                           m.role === 'user'
                             ? 'bg-[var(--solid)] text-[var(--solid-ink)] ml-6'
                             : 'border border-[var(--line)] bg-[var(--card)] text-[var(--ink)] mr-4',
                         )}
                       >
-                        <StreamMarkdown content={m.content} lang={lang} className="text-[11px]" />
+                        <StreamMarkdown content={m.content} lang={lang} className="text-[13px]" />
                       </div>
                     ))
                   )}
@@ -364,12 +372,12 @@ export function NodeDigestDrawer({
       </div>
 
       {/* Footer CTA */}
-      {conceptId !== null ? (
+      {conceptId !== null && !archived ? (
         <div className="flex items-center justify-end gap-2 border-t border-[var(--line)] px-5 py-3.5">
           <button
             type="button"
             onClick={onClose}
-            className="rounded-xl border border-[var(--line)] px-4 py-2 text-xs font-medium text-[var(--mute)] cursor-pointer"
+            className="rounded-xl border border-[var(--line)] px-4 py-2 text-sm font-medium text-[var(--mute)] cursor-pointer"
           >
             {lang === 'zh' ? '关闭' : 'Close'}
           </button>
@@ -380,9 +388,9 @@ export function NodeDigestDrawer({
               onClose();
               onJumpToTutor(conceptId);
             }}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--solid)] px-4 py-2 text-xs font-semibold text-[var(--solid-ink)] hover:brightness-110 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--solid)] px-4 py-2 text-sm font-semibold text-[var(--solid-ink)] hover:brightness-110 cursor-pointer"
           >
-            <span>{lang === 'zh' ? '进入私教精讲舞台' : 'Open in Tutor'}</span>
+            <span>{lang === 'zh' ? '分步精讲' : 'Open in Tutor'}</span>
             <ArrowRight className="size-3.5" />
           </button>
         </div>

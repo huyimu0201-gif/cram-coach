@@ -15,10 +15,23 @@ export function useJobController(lang: Lang) {
   const jobHandlesRef = useRef<Map<string, JobHandle>>(new Map());
   const bridgeCbsRef = useRef<Map<string, () => void>>(new Map());
 
-  useEffect(() => () => {
+  // Keep server work alive through viewport changes. A full restore must
+  // retire both attached streams and starts whose replies are still in flight.
+  const pending = useRef(new Set<() => void>());
+  const resetJobs = useCallback(() => {
     if (doneTimerRef.current) window.clearTimeout(doneTimerRef.current);
-    jobHandlesRef.current.forEach((job) => job.close());
-  }, []);
+    for (const detach of pending.current) detach();
+    setJobsMap({});
+    setLastCompletedJob(null);
+  }, [setJobsMap, setLastCompletedJob]);
+  useEffect(() => resetJobs, [resetJobs]);
+
+  const completeSet = useCallback(() => {
+    if (doneTimerRef.current) window.clearTimeout(doneTimerRef.current);
+    setLastCompletedJob({ id: String(Date.now()), kind: 'set', label: '', tone: 'good', at: Date.now() });
+    doneTimerRef.current = window.setTimeout(() => setLastCompletedJob(null), 2400);
+    playSound('crystal');
+  }, [setLastCompletedJob]);
 
   // Multi-job lifecycle helpers (P1-18)
   const removeJob = useCallback((jobId: string) => {
@@ -101,13 +114,16 @@ export function useJobController(lang: Lang) {
         let settled = false;
         let currentJobId = '';
 
+        const detach = () => finish(null);
         const finish = (val: T | null) => {
           if (settled) return;
           settled = true;
+          pending.current.delete(detach);
           if (currentJobId) removeJob(currentJobId);
           resolve(val);
         };
 
+        pending.current.add(detach);
         startModelJob<T>(
           task,
           params,
@@ -173,6 +189,7 @@ export function useJobController(lang: Lang) {
               );
             },
             onDone: (result) => {
+              if (settled) return;
               playSound('crystal', true);
               if (doneTimerRef.current) window.clearTimeout(doneTimerRef.current);
               setLastCompletedJob({
@@ -191,6 +208,7 @@ export function useJobController(lang: Lang) {
               finish(null);
             },
             onError: (err, result) => {
+              if (settled) return;
               // Legacy views use result.code / keep_draft to preserve work
               // after a server rejection. Do not turn it into a success toast.
               if (result !== undefined) {
@@ -226,7 +244,7 @@ export function useJobController(lang: Lang) {
             }));
           })
           .catch((err) => {
-            if (!signal?.aborted) toast.error(err instanceof Error ? err.message : String(err));
+            if (!settled && !signal?.aborted) toast.error(err instanceof Error ? err.message : String(err));
             finish(null);
           });
       });
@@ -248,5 +266,5 @@ export function useJobController(lang: Lang) {
   );
 
   return { handlePauseJob, handleResumeJob, handleCancelJob, handleOfflineBridgeFromIsland,
-    runAsyncJob, runIndexJob };
+    runAsyncJob, runIndexJob, completeSet, resetJobs };
 }

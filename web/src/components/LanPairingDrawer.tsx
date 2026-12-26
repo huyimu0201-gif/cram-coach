@@ -1,20 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
-import {
-  Check,
-  Copy,
-  Loader2,
-  RefreshCw,
-  ShieldCheck,
-  Smartphone,
-  Terminal,
-  Wifi,
-  X,
-} from 'lucide-react';
+import { Check, Copy, Loader2, RefreshCw, ShieldCheck, Smartphone, Terminal, Wifi, X } from 'lucide-react';
+import { studyApi } from '@/lib/api';
 import { extractQrPath } from '@/lib/assets';
-import { useStore, useWorkspace } from '@/lib/workspaceStore';
-import type { Lang } from '@/lib/types';
-import { cn, formatClock } from '@/lib/utils';
-import { playSound } from '@/lib/prismSound';
+import type { Lang, LanInfo } from '@/lib/types';
 import { VaulDrawerShell } from '@/components/ui/VaulDrawerShell';
 import { toast } from '@/components/ui/sonner';
 
@@ -24,270 +12,129 @@ export interface LanPairingDrawerProps {
   lang: Lang;
 }
 
-/**
- * Desktop LAN Pairing Secondary Drawer (GET /api/lan/info).
- * Renders QR code as pure React SVG via validated path extraction (zero innerHTML / CSP-safe).
- */
+/** Keep the once-only PIN in this drawer for the lifetime of this opening. */
 export function LanPairingDrawer({ open, onClose, lang }: LanPairingDrawerProps) {
-  const { study } = useWorkspace();
-  const lanInfo = useStore(study.lanInfo);
-  const home = useStore(study.home);
-  const [loading, setLoading] = useState(false);
-  const [disabledLan, setDisabledLan] = useState(false);
-  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
-  const [pinDeadline, setPinDeadline] = useState<number | null>(null);
-  const [pinRemaining, setPinRemaining] = useState<number>(600);
-
-  const loadInfo = async (forceFetch = false) => {
-    setDisabledLan(false);
-    if (!forceFetch && home?.lan_enabled === false) {
-      setDisabledLan(true);
-      setPinDeadline(null);
-      setLoading(false);
-      return;
-    }
+  const zh = lang === 'zh';
+  const [info, setInfo] = useState<LanInfo | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [refresh, setRefresh] = useState(0);
+  const [copied, setCopied] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    setInfo(null);
+    if (!open) return;
     setLoading(true);
-    try {
-      const info = await study.refreshLanInfo();
-      if (info.enabled === false || !info.urls || info.urls.length === 0) {
-        setDisabledLan(true);
-        setPinDeadline(null);
-        return;
-      }
-      if (info.pin) {
-        setPinDeadline(Date.now() + 600_000);
-        setPinRemaining(600);
-      } else {
-        setPinDeadline(null);
-      }
-    } catch {
-      setDisabledLan(true);
-      setPinDeadline(null);
-    } finally {
-      setLoading(false);
-    }
-  };
+    void studyApi.lanInfo()
+      .then(result => { if (live) setInfo(result); })
+      .catch(() => { if (live) setInfo(null); })
+      .finally(() => { if (live) setLoading(false); });
+    return () => { live = false; };
+  }, [open, refresh]);
 
   useEffect(() => {
-    if (open) void loadInfo(false);
-    else setPinDeadline(null);
-  }, [open, home?.lan_enabled]);
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(null), 1800);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
 
-  useEffect(() => {
-    if (!open || !pinDeadline) return;
-    const tick = () => {
-      setPinRemaining(Math.max(0, Math.ceil((pinDeadline - Date.now()) / 1000)));
-    };
-    tick();
-    const id = window.setInterval(tick, 1000);
-    return () => window.clearInterval(id);
-  }, [open, pinDeadline]);
-
-  const qrPath = useMemo(() => extractQrPath(lanInfo?.qr_svg ?? ''), [lanInfo?.qr_svg]);
-  const primaryUrl = lanInfo?.urls?.[0] ?? '';
-  const isHttps = primaryUrl.startsWith('https://');
-
-  const handleCopy = async (url: string) => {
+  async function copy(url: string) {
     try {
       await navigator.clipboard.writeText(url);
-      setCopiedUrl(url);
-      playSound('snap');
-      toast.success(lang === 'zh' ? '已复制局域网访问地址' : 'Copied LAN URL');
-      window.setTimeout(() => setCopiedUrl(null), 1600);
+      setCopied(url);
     } catch {
-      toast.error(lang === 'zh' ? '复制失败，请手动选中' : 'Copy failed');
+      toast.error(zh ? '复制失败，请手动选中地址。' : 'Select and copy the address manually.');
     }
-  };
+  }
 
+  const path = useMemo(() => extractQrPath(info?.qr_svg ?? ''), [info?.qr_svg]);
+  const secure = info?.urls?.[0]?.startsWith('https://');
   return (
-    <VaulDrawerShell
-      open={open}
-      onClose={onClose}
-      overlayId="lan-pairing-drawer"
-      testId="lan-pairing-drawer"
-      maxWidthClass="max-w-lg"
-      panelClassName="pt-20 sm:pt-24"
-    >
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] px-5 py-3.5">
-        <div className="flex items-center gap-2 min-w-0">
-          <Smartphone className="size-4 text-[var(--accent)] shrink-0" />
-          <div className="min-w-0">
-            <h2 className="truncate text-base font-bold text-[var(--ink)]">
-              {lang === 'zh' ? '手机 / 平板口袋配对' : 'Phone / Tablet Pairing'}
-            </h2>
-            <p className="text-[11px] text-[var(--mute)]">
-              {lang === 'zh' ? '零 AI 局域网复习终端 · 仅回环端可见 PIN' : 'Zero-AI pocket review terminal'}
-            </p>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label={lang === 'zh' ? '关闭配对抽屉' : 'Close'}
-          className="inline-flex size-8 items-center justify-center rounded-xl text-[var(--mute)] hover:bg-[var(--side)] cursor-pointer"
-        >
-          <X className="size-4" />
-        </button>
+    <VaulDrawerShell open={open} onClose={onClose} overlayId="lan-pairing-drawer"
+      testId="lan-pairing-drawer" maxWidthClass="max-w-lg">
+      <div className="flex items-center justify-between border-b border-[var(--line)] px-5 py-3">
+        <h2 className="flex items-center gap-2 text-lg font-semibold">
+          <Smartphone size={20} className="text-[var(--accent)]" />
+          {zh ? '手机与平板配对' : 'Pair your phone or tablet'}
+        </h2>
+        <button type="button" onClick={onClose} aria-label={zh ? '关闭配对' : 'Close pairing'}
+          className="grid size-11 place-items-center rounded-xl hover:bg-[var(--side)]"><X size={19} /></button>
       </div>
-
-      <div className="flex-1 overflow-y-auto p-5 space-y-4 text-xs">
+      <div className="min-h-0 flex-1 space-y-5 overflow-y-auto p-5 text-sm leading-relaxed">
         {loading ? (
-          <div className="flex items-center justify-center py-16 text-[var(--mute)]">
-            <Loader2 className="size-5 animate-spin mr-2" />
-            <span>{lang === 'zh' ? '正在读取局域网配对状态...' : 'Loading pairing info...'}</span>
-          </div>
-        ) : disabledLan || !lanInfo || lanInfo.urls.length === 0 ? (
-          <div className="space-y-4">
-            <div className="rounded-2xl border border-[var(--line)] bg-[var(--paper)]/80 p-4 space-y-2">
-              <div className="flex items-center gap-2 font-bold text-[var(--ink)]">
-                <Terminal className="size-4 text-[var(--accent)]" />
-                <span>{lang === 'zh' ? '当前服务未开启局域网监听 (--lan)' : 'LAN mode not enabled'}</span>
-              </div>
-              <p className="text-[11px] text-[var(--mute)] leading-relaxed">
-                {lang === 'zh'
-                  ? '默认出于隐私保护仅监听本机回环地址。请在终端使用以下任一命令启动后，再打开本页扫码配对：'
-                  : 'For privacy, serve listens on loopback only. Restart with one of these commands:'}
-              </p>
-              <div className="space-y-2 font-mono text-[11px]">
-                <div className="rounded-xl border border-[var(--line)] bg-[var(--card)] p-2.5 text-[var(--ink)]">
-                  <div className="text-[9.5px] font-sans text-[var(--mute)] mb-1">
-                    {lang === 'zh' ? '局域网在线直连（HTTP）：' : 'LAN Online Direct (HTTP):'}
-                  </div>
-                  <code>python -m cram_coach serve --lan</code>
-                </div>
-                <div className="rounded-xl border border-[var(--line)] bg-[var(--card)] p-2.5 text-[var(--ink)]">
-                  <div className="text-[9.5px] font-sans text-[var(--mute)] mb-1">
-                    {lang === 'zh' ? '完全离线 PWA 安装（受信任 HTTPS 证书）：' : 'Offline PWA (Trusted HTTPS):'}
-                  </div>
-                  <code>python -m cram_coach serve --lan --cert chain.pem --key key.pem</code>
-                </div>
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => void loadInfo(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--solid)] px-4 py-2 font-semibold text-[var(--solid-ink)] cursor-pointer"
-            >
-              <RefreshCw className="size-3.5" />
-              <span>{lang === 'zh' ? '重新检测' : 'Retry'}</span>
-            </button>
-          </div>
+          <p role="status" className="flex items-center gap-2 text-[var(--mute)]">
+            <Loader2 size={17} className="animate-spin" /> {zh ? '检查配对状态…' : 'Checking connection…'}
+          </p>
+        ) : !info?.urls?.length ? (
+          <>
+            <h3 className="flex items-center gap-2 font-semibold">
+              <Terminal size={17} />
+              {info?.enabled === false ? (zh ? '当前只允许本机访问' : 'This computer only')
+                : (zh ? '没有可用的局域网地址' : 'No LAN address available')}
+            </h3>
+            <p className="text-[var(--mute)]">{zh
+              ? '先连接可信的局域网，用以下命令之一重启电脑服务，再打开此页扫码。'
+              : 'Join a trusted network and restart the desktop server with one of these commands.'}</p>
+            <section className="space-y-2 rounded-2xl border border-[var(--line)] bg-[var(--card)] p-4">
+              <h3 className="font-semibold">{zh ? '离线重开 · HTTPS' : 'Offline launch · HTTPS'}</h3>
+              <code className="block break-words rounded-lg bg-[var(--side)] p-3">naiwa-coach serve --lan --cert chain.pem --key key.pem</code>
+              <p className="text-[var(--mute)]">{zh
+                ? '证书须覆盖访问 IP 并受手机信任。固定使用同一协议、地址与端口，才可复用离线记录。'
+                : 'Trust a certificate covering the IP address. Keep the same protocol, address and port to reuse offline data.'}</p>
+            </section>
+            <section className="space-y-2 rounded-2xl border border-[var(--line)] bg-[var(--card)] p-4">
+              <h3 className="font-semibold">{zh ? '在线直连 · HTTP' : 'Online access · HTTP'}</h3>
+              <code className="block rounded-lg bg-[var(--side)] p-3">naiwa-coach serve --lan</code>
+              <p className="text-[var(--warn)]">{zh ? '连接未加密，断网后请保留当前页面。' :
+                'Unencrypted connection. Keep the page open if disconnected.'}</p>
+            </section>
+          </>
         ) : (
           <>
-            {/* Honest Protocol Status Card */}
-            <div
-              className={cn(
-                'rounded-2xl border p-3.5 flex items-start gap-2.5',
-                isHttps
-                  ? 'border-[var(--good)]/40 bg-[var(--good-tint)]/35'
-                  : 'border-[var(--warn)]/40 bg-[var(--warn-tint)]/35',
-              )}
-            >
-              {isHttps ? (
-                <ShieldCheck className="size-4 shrink-0 text-[var(--good)] mt-0.5" />
-              ) : (
-                <Wifi className="size-4 shrink-0 text-[var(--warn)] mt-0.5" />
-              )}
-              <div className="space-y-0.5 leading-relaxed">
-                <div className="font-bold text-[var(--ink)]">
-                  {isHttps
-                    ? lang === 'zh' ? 'HTTPS 安全离线 PWA 模式' : 'HTTPS Offline-Capable PWA'
-                    : lang === 'zh' ? '局域网 HTTP 在线直连模式' : 'LAN HTTP Online Direct'}
-                </div>
-                <p className="text-[11px] text-[var(--mute)]">
-                  {isHttps
-                    ? lang === 'zh'
-                      ? '手机浏览器可注册 Service Worker，支持添加到主屏幕后断网离线刷题与回流同步。'
-                      : 'Supports Service Worker offline caching and home-screen install.'
-                    : lang === 'zh'
-                      ? '当前为明文 HTTP，仅支持同 Wi-Fi 在线直连与临时配对，无法注册手机离线 Service Worker。若需断网离线使用，请使用 --cert / --key 启动 HTTPS。'
-                      : 'Plain HTTP cannot register a mobile Service Worker. Configure HTTPS with --cert / --key for offline PWA.'}
-                </p>
-              </div>
+            <div className="flex items-start gap-2 rounded-xl bg-[var(--side)] p-4">
+              {secure ? <ShieldCheck size={17} className="mt-1 shrink-0 text-[var(--good)]" />
+                : <Wifi size={17} className="mt-1 shrink-0 text-[var(--warn)]" />}
+              <p>{secure ? (zh
+                ? '先添加到主屏幕，再从主屏幕打开并配对。看到“离线可用”后即可断网重开。'
+                : 'Add to Home Screen, then launch and pair from there. Wait for “Offline ready” before disconnecting.')
+                : (zh ? '连接未加密，仅限可信网络。离线重开需用 --cert 和 --key 启动受信任的 HTTPS。'
+                  : 'Unencrypted HTTP. Use only on a trusted network. Offline launch needs trusted HTTPS with --cert and --key.')}</p>
             </div>
-
-            {/* Step 1: QR Code */}
-            <section className="rounded-2xl border border-[var(--line)] bg-[var(--card)] p-4 flex flex-col items-center gap-3 text-center">
-              <div className="text-[11px] font-bold text-[var(--ink)]">
-                {lang === 'zh' ? '第 1 步 · 手机/平板扫码打开' : 'Step 1 · Scan QR on Phone/Tablet'}
-              </div>
-              {qrPath ? (
-                <div className="rounded-2xl bg-white p-3 shadow-sm border border-black/10">
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 33 33"
-                    width={168}
-                    height={168}
-                    shapeRendering="crispEdges"
-                    role="img"
-                    aria-label="LAN Pairing QR Code"
-                  >
-                    <rect width="33" height="33" fill="#ffffff" />
-                    <path d={qrPath} fill="#090b10" />
-                  </svg>
-                </div>
-              ) : null}
-
-              <div className="w-full space-y-1.5">
-                {lanInfo.urls.map((url) => (
-                  <div
-                    key={url}
-                    className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 font-mono text-[11px]"
-                  >
-                    <span className="truncate text-[var(--ink)]">{url}</span>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopy(url)}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-[var(--tint)] px-2 py-1 text-[10px] font-sans font-semibold text-[var(--accent)] cursor-pointer"
-                    >
-                      {copiedUrl === url ? <Check className="size-3" /> : <Copy className="size-3" />}
-                      <span>{copiedUrl === url ? (lang === 'zh' ? '已复制' : 'Copied') : lang === 'zh' ? '复制' : 'Copy'}</span>
-                    </button>
-                  </div>
-                ))}
-              </div>
+            <section className="space-y-3">
+              <h3 className="font-semibold">{zh ? '1 · 手机连上同一局域网并扫码' : '1 · Scan on the same network'}</h3>
+              {path && <svg viewBox="0 0 33 33" width={198} height={198} className="mx-auto rounded-xl"
+                shapeRendering="crispEdges" role="img" aria-label={zh ? '局域网地址二维码' : 'LAN pairing QR code'}>
+                <rect width="33" height="33" fill="#fff" /><path d={path} fill="#101418" />
+              </svg>}
+              {info.urls.map(url => <div key={url} className="flex items-center justify-between gap-2 rounded-xl border border-[var(--line)] px-3">
+                <code className="select-all break-all">{url}</code>
+                <button type="button" className="inline-flex min-h-11 shrink-0 items-center gap-2 text-[var(--accent)]"
+                  onClick={() => void copy(url)}>
+                  {copied === url ? <Check size={16} /> : <Copy size={16} />}
+                  {copied === url ? (zh ? '已复制' : 'Copied') : (zh ? '复制' : 'Copy')}
+                </button>
+              </div>)}
             </section>
-
-            {/* Step 2: 6-digit PIN */}
-            <section className="rounded-2xl border border-[var(--line)] bg-[var(--card)] p-4 space-y-3 text-center">
-              <div className="flex items-center justify-between text-[11px]">
-                <span className="font-bold text-[var(--ink)]">
-                  {lang === 'zh' ? '第 2 步 · 输入 6 位一次性配对 PIN' : 'Step 2 · Enter 6-Digit PIN'}
-                </span>
-                {lanInfo.pin ? (
-                  <span className="font-mono text-[var(--accent)] font-semibold cc-tabular">
-                    {formatClock(pinRemaining)}
-                  </span>
-                ) : null}
-              </div>
-
-              {lanInfo.pin && pinRemaining > 0 ? (
+            <section className="space-y-3">
+              <h3 className="font-semibold">{zh ? '2 · 在手机上输入一次性 PIN' : '2 · Enter this PIN on your device'}</h3>
+              {info.pin ? (
                 <div className="flex justify-center gap-2" data-testid="lan-pin-digits">
-                  {lanInfo.pin.split('').map((digit, i) => (
-                    <span
-                      key={i}
-                      className="flex h-12 w-10 items-center justify-center rounded-xl border border-[var(--accent)]/40 bg-[var(--tint)]/55 font-mono text-2xl font-bold text-[var(--ink)] cc-tabular"
-                    >
-                      {digit}
-                    </span>
-                  ))}
+                  {info.pin.split('').map((digit, i) => <span key={i}
+                    className="grid h-12 w-10 place-items-center rounded-xl bg-[var(--tint)] text-2xl font-semibold text-[var(--accent)]">
+                    {digit}
+                  </span>)}
                 </div>
-              ) : (
-                <div className="rounded-xl border border-[var(--warn)]/40 bg-[var(--warn-tint)]/40 p-3 text-[11px] text-[var(--warn)]">
-                  {lang === 'zh'
-                    ? 'PIN 已过期或已完成单次配对（限 5 次尝试）。如需重新配对请重启服务。'
-                    : 'PIN expired or already used. Restart server to issue a new PIN.'}
-                </div>
-              )}
-
-              <p className="text-[10.5px] text-[var(--mute)]">
-                {lang === 'zh'
-                  ? '设备端零 AI、零 API Key，仅同步 T0 原题、挖空卡、图谱精华与急救表。'
-                  : 'Mobile device runs zero AI and syncs compact snapshots only.'}
-              </p>
+              ) : <p className="text-[var(--warn)]">{zh ? 'PIN 已使用或失效。重启服务后可重新配对。' :
+                'PIN used or expired. Restart the desktop server to pair again.'}</p>}
+              <p className="text-[var(--mute)]">{zh
+                ? 'PIN 从服务启动起 10 分钟内有效，最多尝试 5 次。手机仅获取在学课程名称和所选复习包，不接收模型密钥。'
+                : 'This PIN expires 10 minutes after server startup or after five attempts. Your phone receives active course names and the selected pack, never model keys.'}</p>
             </section>
           </>
         )}
+        {!loading && <button type="button" className="inline-flex min-h-11 items-center gap-2 rounded-xl bg-[var(--tint)] px-4 font-semibold text-[var(--accent)]"
+          onClick={() => setRefresh(value => value + 1)}>
+          <RefreshCw size={16} /> {zh ? '刷新配对状态' : 'Refresh pairing status'}
+        </button>}
       </div>
     </VaulDrawerShell>
   );

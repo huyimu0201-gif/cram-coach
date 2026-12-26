@@ -1,42 +1,16 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Command } from 'cmdk';
 import {
-  BookOpen,
-  Brain,
-  ClipboardCheck,
-  Download,
-  FileText,
-  FolderSync,
-  ImagePlus,
-  LayoutDashboard,
-  Loader2,
-  Lock,
-  Maximize2,
-  Network,
-  Search,
-  SlidersHorizontal,
-  Smartphone,
-  Sparkles,
-  Target,
-  X,
+  BookOpen, Brain, ClipboardCheck, ClipboardPlus, Download, FileText, FolderSync, ImagePlus,
+  LayoutDashboard, LibraryBig, Loader2, Maximize2, Network, Search, SlidersHorizontal, Smartphone,
+  Sparkles, Target, X, type LucideIcon,
 } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
-import { apiPost, ApiError } from '@/lib/api';
-import { EMPTY_ASSETS } from '@/lib/assets';
+import { apiPost } from '@/lib/api';
 import { useOverlayLayer } from '@/lib/overlayStack';
-import type {
-  CourseInfo,
-  CourseInfoSummary,
-  Lang,
-  LensMeta,
-  MainView,
-  OutlineResponse,
-  SearchHit,
-} from '@/lib/types';
-import { cn } from '@/lib/utils';
-import { getMotionTransition, usePrismPrefs } from '@/lib/prismMotion';
+import { useDialogFocus } from '@/lib/dialogFocus';
 import { playSound } from '@/lib/prismSound';
-import { EmptyIllustration } from '@/components/ui/OpticalBadge';
+import type { CourseInfo, CourseInfoSummary, Lang, LensMeta, MainView, OutlineResponse, SearchHit } from '@/lib/types';
+import '@/styles/commands.css';
 
 export interface CommandPaletteProps {
   open: boolean;
@@ -44,6 +18,7 @@ export interface CommandPaletteProps {
   courses: CourseInfo[];
   course: string;
   courseLocked: boolean;
+  externalEmbedding: string;
   outline: OutlineResponse | null;
   lenses: LensMeta[];
   onSelectCourse: (name: string) => void;
@@ -59,433 +34,161 @@ export interface CommandPaletteProps {
   onExportAnki: () => void;
   onExportObsidian: () => void;
   onExportSnapshot: () => void;
-  onOpenLanPairing?: () => void;
-  onToggleZen?: () => void;
+  onOpenLanPairing: () => void;
+  onToggleZen: () => void;
+  onCapture: () => void;
   lang: Lang;
 }
+type Result = Partial<SearchHit> & {
+  id: number; filename: string; num: number; course?: string; body?: string;
+  term?: string; status?: string; tier?: string; partial?: boolean;
+};
+type Entry = {
+  id: string; text: string; keywords?: string; icon: LucideIcon; hint?: string; run: () => void;
+};
+const views = [
+  ['dashboard', '今日学习', 'Today', LayoutDashboard],
+  ['tutor', '分步精讲', 'Tutor', BookOpen],
+  ['practice', '刷题与复习', 'Practice & review', Target],
+  ['vision', '截图解题', 'Vision', ImagePlus],
+  ['graph', '知识图谱', 'Knowledge graph', Network],
+  ['mock', '模拟考试', 'Mock exam', ClipboardCheck],
+  ['library', '课程与数据', 'Library', LibraryBig],
+] as const;
 
-/**
- * Global `Ctrl/Cmd + K` command palette powered by `cmdk`.
- * Covers course switching, views, 10+ Thinking Lenses, concept jumps,
- * cross-semester full-text source search, and cheatsheet/Anki/Obsidian/snapshot exports.
- */
-export function CommandPalette({
-  open,
-  onClose,
-  courses,
-  course,
-  courseLocked,
-  outline,
-  lenses,
-  onSelectCourse,
-  onSelectView,
-  onSelectConcept,
-  onRunLens,
-  onJumpToPage,
-  onOpenCheatsheet,
-  onOpenMemory,
-  onOpenImport,
-  onOpenLensStudio,
-  onOpenSettings,
-  onExportAnki,
-  onExportObsidian,
-  onExportSnapshot,
-  onOpenLanPairing,
-  onToggleZen,
-  lang,
-}: CommandPaletteProps) {
+export function CommandPalette(p: CommandPaletteProps) {
+  const { open, onClose, course, courses, courseLocked, lang, externalEmbedding } = p;
+  const zh = lang === 'zh';
+  const dialog = useRef<HTMLDivElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  useDialogFocus(dialog, open);
   const { zClass } = useOverlayLayer('command-palette', 'command-palette', open, onClose);
-  const [prefs] = usePrismPrefs();
   const [query, setQuery] = useState('');
-  const [globalScope, setGlobalScope] = useState(true);
-  const [hits, setHits] = useState<Array<SearchHit & { course?: string; status?: string; term?: string }>>([]);
+  const [all, setAll] = useState(true);
+  const [consent, setConsent] = useState('');
+  const [composing, setComposing] = useState(false);
+  const [found, setFound] = useState<{ key: string; hits: Result[]; truncated?: boolean; failed?: boolean }>();
   const [anchors, setAnchors] = useState<CourseInfoSummary['anchors']>([]);
-  const [searching, setSearching] = useState(false);
-
+  const archived = courses.some(c => c.name === course && c.status === 'archived');
+  const commandsOnly = query.trimStart().startsWith('> ');
+  const q = (commandsOnly ? query.trimStart().slice(2) : query).trim();
+  const terms = q.toLowerCase().split(/\s+/);
+  const match = (...values: (string | undefined)[]) => !q || terms.every(term => values.join(' ').toLowerCase().includes(term));
+  const selection = JSON.stringify([course, all, query, externalEmbedding]);
+  const remote = !!externalEmbedding && selection === consent;
+  const key = JSON.stringify([selection, remote]);
+  const shouldSearch = open && !courseLocked && !commandsOnly && !composing && q.length > 0 && q.length <= 500;
+  const result = shouldSearch && key === found?.key ? found : null;
+  const pending = shouldSearch && !result;
   useEffect(() => {
-    if (!open) return;
-    setQuery('');
-    setHits([]);
-    if (course && !courseLocked) {
-      apiPost<CourseInfoSummary>('info', { course })
-        .then((res) => setAnchors(res.anchors ?? []))
-        .catch(() => setAnchors([]));
-    } else {
-      setAnchors([]);
-    }
+    if (!open || !course || courseLocked) return;
+    let alive = true;
+    apiPost<CourseInfoSummary>('info', { course }).then(data => { if (alive) setAnchors(data.anchors ?? []); }).catch(() => {});
+    return () => { alive = false; };
   }, [open, course, courseLocked]);
-
-  // Debounced full-text source search (cross-semester or current course) when query length >= 2
   useEffect(() => {
-    if (!open || courseLocked) return;
-    if (!globalScope && !course) return;
-    const q = query.trim();
-    if (q.length < 2) {
-      setHits([]);
-      return;
-    }
-    let cancelled = false;
-    const t = window.setTimeout(async () => {
-      setSearching(true);
+    if (!shouldSearch) return;
+    let alive = true;
+    const timer = window.setTimeout(async () => {
       try {
-        const params = globalScope ? { query: q } : { course, query: q };
-        const res = await apiPost<{ results: Array<SearchHit & { course?: string; status?: string; term?: string }> }>('search', params);
-        if (!cancelled) setHits(res.results ?? []);
-      } catch (err) {
-        if (!cancelled) {
-          if (err instanceof ApiError && err.status === 404) setHits([]);
-        }
-      } finally {
-        if (!cancelled) setSearching(false);
+        const res = await apiPost<{ results: Result[]; truncated?: boolean }>('search_evidence', {
+          ...(all ? {} : { course }), query: q,
+          embedding_destination: remote ? externalEmbedding : '',
+        });
+        if (alive) setFound({ key, hits: res.results ?? [], truncated: res.truncated });
+      } catch {
+        if (alive) setFound({ key, hits: [], failed: true });
       }
-    }, 240);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(t);
-    };
-  }, [open, query, course, courseLocked, globalScope]);
-
-  const runAndClose = (fn: () => void) => {
-    playSound('pebble');
-    onClose();
-    fn();
+    }, 190);
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [shouldSearch, q, key, all, course, remote, externalEmbedding]);
+  function run(task: () => void) { playSound('pebble'); onClose(); task(); }
+  const actions: Entry[] = views.flatMap(([id, cn, en, icon], i) => {
+    if ((archived && !['dashboard','graph','library'].includes(id)) || (courseLocked && id !== 'mock')) return [];
+    return [{ id, icon, text: zh ? cn : en, keywords: [cn, en, id === 'library' ? '备份 快照 回收站 时间机器 backup trash' : ''].join(' '),
+      hint: i < 6 ? 'Alt ' + (i + 1) : '', run: () => p.onSelectView(id) }];
+  });
+  const utilities: Array<[string, string, string, LucideIcon, () => void, boolean?]> = [
+    ['capture paste ctrl v', '快速收录', 'Quick capture', ClipboardPlus, p.onCapture, true],
+    ['cheatsheet a4 print', '速查表', 'Study sheet', FileText, p.onOpenCheatsheet, true],
+    ['lens studio', '认知透镜', 'Lens studio', Sparkles, p.onOpenLensStudio, true],
+    ['memory', '学情记忆', 'Coach memory', Brain, p.onOpenMemory, true],
+    ['import sync paper split', '导入资料与拆卷', 'Import and split papers', FolderSync, p.onOpenImport],
+    ['anki apkg', '导出 Anki 牌组', 'Export Anki deck', Download, p.onExportAnki],
+    ['obsidian zip', '导出 Obsidian 库', 'Export Obsidian vault', Download, p.onExportObsidian],
+    ['backup snapshot zip', '导出单课快照', 'Export course snapshot', Download, p.onExportSnapshot],
+    ['settings model', '设置与模型', 'Settings and models', SlidersHorizontal, p.onOpenSettings],
+    ['lan mobile pair phone', '手机配对', 'Pair a phone', Smartphone, p.onOpenLanPairing],
+    ['zen focus', '切换专注模式', 'Toggle focus mode', Maximize2, p.onToggleZen],
+  ];
+  const group = (name: string, rows: Entry[], limit = 60) => {
+    const visible = rows.filter(r => match(r.text, r.keywords, r.hint)).slice(0, limit);
+    return visible.length ? <Command.Group heading={name}>
+      {visible.map(({ id, icon: Icon, text, hint, run: action }) =>
+        <Command.Item value={id} key={id} onSelect={() => run(action)}>
+          <Icon /><span title={text}>{text}</span>{hint && <small>{hint}</small>}
+        </Command.Item>)}
+    </Command.Group> : null;
   };
-
-  return (
-    <AnimatePresence>
-      {open ? (
-        <div className={cn('fixed inset-0 flex items-start justify-center px-3 pt-20 sm:pt-24', zClass)}>
-          <div className="fixed inset-0 bg-black/52" onClick={onClose} />
-          <motion.div
-            data-testid="search-modal"
-            data-prism-refract="1"
-            initial={{ opacity: 0, y: -12, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: -10, scale: 0.97 }}
-            transition={getMotionTransition('snappy', prefs.motion)}
-            className="glass-drawer cc-cmdk-root relative z-10 w-full max-w-2xl overflow-hidden rounded-2xl shadow-2xl"
-          >
-            <Command label={lang === 'zh' ? '全局命令面板' : 'Command Palette'} loop>
-              <div className="flex items-center gap-2 border-b border-[var(--line)] px-4 py-3">
-                <Search className="size-4 text-[var(--accent)] shrink-0" />
-                <Command.Input
-                  autoFocus
-                  value={query}
-                  onValueChange={setQuery}
-                  placeholder={
-                    lang === 'zh'
-                      ? '输入命令、透镜、考点或跨学期原页关键词...'
-                      : 'Search commands, lenses, concepts, or pages across semesters...'
-                  }
-                />
-                <button
-                  type="button"
-                  onClick={() => setGlobalScope((v) => !v)}
-                  className={cn(
-                    'shrink-0 rounded-full border px-2 py-0.5 text-[10px] font-semibold cursor-pointer',
-                    globalScope
-                      ? 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)]'
-                      : 'border-[var(--line)] text-[var(--mute)]',
-                  )}
-                >
-                  {globalScope ? (lang === 'zh' ? '跨学期' : 'All terms') : lang === 'zh' ? '当前课' : 'Current'}
-                </button>
-                {searching ? <Loader2 className="size-4 animate-spin text-[var(--mute)] shrink-0" /> : null}
-                <button
-                  type="button"
-                  onClick={onClose}
-                  aria-label={lang === 'zh' ? '关闭' : 'Close'}
-                  className="rounded-lg p-1 text-[var(--mute)] hover:bg-[var(--side)] cursor-pointer"
-                >
-                  <X className="size-4" />
-                </button>
-              </div>
-
-              <Command.List className="max-h-[62vh] overflow-y-auto p-2">
-                <Command.Empty>
-                  <div className="flex flex-col items-center gap-3 py-4">
-                    <EmptyIllustration src={EMPTY_ASSETS.search} size="sm" />
-                    <span>{lang === 'zh' ? '未找到匹配项，换个关键词试试' : 'No matching commands or pages'}</span>
-                  </div>
-                </Command.Empty>
-
-                {/* Views */}
-                <Command.Group heading={lang === 'zh' ? '视图切换' : 'Views'}>
-                  {[
-                    { id: 'dashboard' as MainView, zh: '冲刺驾驶舱', en: 'Sprint Cockpit', icon: LayoutDashboard },
-                    { id: 'tutor' as MainView, zh: '精讲 / 以题带课', en: 'Tutor', icon: BookOpen },
-                    { id: 'practice' as MainView, zh: '刷题与 FSRS', en: 'Practice & FSRS', icon: Sparkles },
-                    { id: 'vision' as MainView, zh: '截图解题 (Vision)', en: 'Vision Solver', icon: ImagePlus },
-                    { id: 'graph' as MainView, zh: '知识图谱', en: 'Knowledge Graph', icon: Network },
-                    { id: 'mock' as MainView, zh: '模拟考场', en: 'Mock Exam', icon: ClipboardCheck },
-                  ].map((v) => {
-                    const Icon = v.icon;
-                    const disabled = courseLocked && v.id !== 'mock' && v.id !== 'dashboard';
-                    return (
-                      <Command.Item
-                        key={v.id}
-                        value={`${v.zh} ${v.en} view`}
-                        disabled={disabled}
-                        onSelect={() => runAndClose(() => onSelectView(v.id))}
-                      >
-                        <span className="flex items-center gap-2">
-                          <Icon className="size-3.5 text-[var(--accent)]" />
-                          <span>{lang === 'zh' ? v.zh : v.en}</span>
-                        </span>
-                        {disabled ? <Lock className="size-3 text-[var(--danger)]" /> : null}
-                      </Command.Item>
-                    );
-                  })}
-                </Command.Group>
-
-                {/* Courses */}
-                {courses.length > 0 ? (
-                  <Command.Group heading={lang === 'zh' ? '切换课程' : 'Courses'}>
-                    {courses.map((c) => (
-                      <Command.Item
-                        key={c.name}
-                        value={`course ${c.name}`}
-                        onSelect={() => runAndClose(() => onSelectCourse(c.name))}
-                      >
-                        <span className="flex items-center gap-2">
-                          <BookOpen className="size-3.5 text-[var(--mute)]" />
-                          <span>{c.name}</span>
-                        </span>
-                        {c.name === course ? (
-                          <span className="text-[10px] font-semibold text-[var(--accent)]">
-                            {lang === 'zh' ? '当前' : 'Current'}
-                          </span>
-                        ) : null}
-                      </Command.Item>
-                    ))}
-                  </Command.Group>
-                ) : null}
-
-                {/* Thinking Lenses */}
-                {!courseLocked && lenses.length > 0 ? (
-                  <Command.Group heading={lang === 'zh' ? '认知透镜 (Thinking Lenses)' : 'Thinking Lenses'}>
-                    {lenses.map((l) => (
-                      <Command.Item
-                        key={l.id}
-                        value={`lens ${l.title} ${l.category} ${l.id} ${l.summary}`}
-                        onSelect={() => runAndClose(() => onRunLens(l.id))}
-                      >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <Sparkles className="size-3.5 text-[var(--accent)] shrink-0" />
-                          <span className="truncate">{l.title}</span>
-                          <span className="truncate text-[10px] text-[var(--mute)]">{l.summary}</span>
-                        </span>
-                        <span className="shrink-0 text-[10px] text-[var(--mute)]">{l.category}</span>
-                      </Command.Item>
-                    ))}
-                  </Command.Group>
-                ) : null}
-
-                {/* Concepts */}
-                {!courseLocked && (outline?.concepts.length ?? 0) > 0 ? (
-                  <Command.Group heading={lang === 'zh' ? '考点直达' : 'Jump to Concept'}>
-                    {(outline?.concepts ?? []).slice(0, 30).map((c) => (
-                      <Command.Item
-                        key={c.id}
-                        value={`concept ${c.title} ${c.chapter}`}
-                        onSelect={() => runAndClose(() => onSelectConcept(c.id))}
-                      >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <Target className="size-3.5 text-[var(--accent)] shrink-0" />
-                          <span className="truncate">{c.title}</span>
-                        </span>
-                        <span className="shrink-0 text-[10px] text-[var(--mute)]">{c.chapter}</span>
-                      </Command.Item>
-                    ))}
-                  </Command.Group>
-                ) : null}
-
-                {/* Full-text search hits */}
-                {!courseLocked && hits.length > 0 ? (
-                  <Command.Group heading={globalScope ? (lang === 'zh' ? '跨学期讲义匹配' : 'Cross-Semester Hits') : lang === 'zh' ? '讲义原页匹配' : 'Source Page Hits'}>
-                    {hits.map((hit, idx) => (
-                      <Command.Item
-                        key={`hit-${hit.course ?? course}-${hit.id}-${idx}`}
-                        value={`hit ${hit.course ?? ''} ${hit.term ?? ''} ${hit.anchor} ${hit.title} ${hit.excerpt} ${query}`}
-                        onSelect={() =>
-                          runAndClose(() => {
-                            if (hit.course && hit.course !== course) {
-                              onSelectCourse(hit.course);
-                            }
-                            onJumpToPage(hit.id, hit.cite);
-                          })
-                        }
-                      >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <FileText className="size-3.5 text-[var(--accent)] shrink-0" />
-                          {hit.course ? (
-                            <span className={cn(
-                              'shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold',
-                              hit.status === 'archived'
-                                ? 'bg-[var(--side)] text-[var(--mute)]'
-                                : 'bg-[var(--tint)] text-[var(--accent)]',
-                            )}>
-                              {hit.course}{hit.status === 'archived' ? (lang === 'zh' ? ' · 归档' : ' · Arch') : ''}
-                            </span>
-                          ) : null}
-                          <span className="truncate">{hit.anchor || hit.title || hit.excerpt.slice(0, 32)}</span>
-                        </span>
-                        <span className="shrink-0 font-mono text-[10px] text-[var(--mute)]">{hit.cite}</span>
-                      </Command.Item>
-                    ))}
-                  </Command.Group>
-                ) : null}
-
-                {/* Anchors */}
-                {!courseLocked && hits.length === 0 && anchors.length > 0 ? (
-                  <Command.Group heading={lang === 'zh' ? '本课锚点速览' : 'Anchors'}>
-                    {anchors.slice(0, 10).map((a) => (
-                      <Command.Item
-                        key={`anchor-${a.id}-${a.anchor}`}
-                        value={`anchor ${a.anchor} ${a.filename}`}
-                        onSelect={() =>
-                          runAndClose(() => onJumpToPage(a.id, `(${a.filename} p.${a.num})`))
-                        }
-                      >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <FileText className="size-3.5 text-[var(--mute)] shrink-0" />
-                          <span className="truncate">{a.anchor}</span>
-                        </span>
-                        <span className="shrink-0 font-mono text-[10px] text-[var(--mute)]">
-                          {a.filename} p.{a.num}
-                        </span>
-                      </Command.Item>
-                    ))}
-                  </Command.Group>
-                ) : null}
-
-                <Command.Separator />
-
-                {/* Tools & Exports */}
-                <Command.Group heading={lang === 'zh' ? '工具与导出' : 'Tools & Exports'}>
-                  <Command.Item
-                    value="cheatsheet a4 print 速查表 小抄"
-                    disabled={courseLocked}
-                    onSelect={() => runAndClose(onOpenCheatsheet)}
-                  >
-                    <span className="flex items-center gap-2">
-                      <FileText className="size-3.5 text-[var(--accent)]" />
-                      <span>{lang === 'zh' ? 'A4 考前速查表' : 'A4 Cheatsheet'}</span>
-                    </span>
-                  </Command.Item>
-                  <Command.Item
-                    value="lens studio 透镜工坊 自定义透镜"
-                    onSelect={() => runAndClose(onOpenLensStudio)}
-                  >
-                    <span className="flex items-center gap-2">
-                      <Sparkles className="size-3.5 text-[var(--accent)]" />
-                      <span>{lang === 'zh' ? '认知透镜工坊' : 'Lens Studio'}</span>
-                    </span>
-                  </Command.Item>
-                  <Command.Item
-                    value="memory 学情记忆 L1 L2 L3"
-                    disabled={courseLocked}
-                    onSelect={() => runAndClose(onOpenMemory)}
-                  >
-                    <span className="flex items-center gap-2">
-                      <Brain className="size-3.5 text-[var(--accent)]" />
-                      <span>{lang === 'zh' ? '三层学情记忆' : 'Learning Memory'}</span>
-                    </span>
-                  </Command.Item>
-                  <Command.Item
-                    value="import sync paper split 导入 同步 拆卷 快照"
-                    onSelect={() => runAndClose(onOpenImport)}
-                  >
-                    <span className="flex items-center gap-2">
-                      <FolderSync className="size-3.5 text-[var(--accent)]" />
-                      <span>{lang === 'zh' ? '导入、真题拆卷与快照迁移' : 'Import, Papers & Snapshots'}</span>
-                    </span>
-                  </Command.Item>
-                  <Command.Item
-                    value="export anki apkg 导出"
-                    disabled={courseLocked}
-                    onSelect={() => runAndClose(onExportAnki)}
-                  >
-                    <span className="flex items-center gap-2">
-                      <Download className="size-3.5 text-[var(--good)]" />
-                      <span>{lang === 'zh' ? '导出 Anki 牌组 (.apkg)' : 'Export Anki (.apkg)'}</span>
-                    </span>
-                  </Command.Item>
-                  <Command.Item
-                    value="export obsidian zip 双链 导出"
-                    disabled={courseLocked}
-                    onSelect={() => runAndClose(onExportObsidian)}
-                  >
-                    <span className="flex items-center gap-2">
-                      <Download className="size-3.5 text-[var(--good)]" />
-                      <span>{lang === 'zh' ? '导出 Obsidian 库 (.zip)' : 'Export Obsidian (.zip)'}</span>
-                    </span>
-                  </Command.Item>
-                  <Command.Item
-                    value="export snapshot zip 快照 备份"
-                    disabled={courseLocked}
-                    onSelect={() => runAndClose(onExportSnapshot)}
-                  >
-                    <span className="flex items-center gap-2">
-                      <Download className="size-3.5 text-[var(--accent)]" />
-                      <span>{lang === 'zh' ? '导出单课快照 (.zip)' : 'Export Course Snapshot'}</span>
-                    </span>
-                  </Command.Item>
-                  <Command.Item
-                    value="settings model vision 4role 模型设置 体检"
-                    onSelect={() => runAndClose(onOpenSettings)}
-                  >
-                    <span className="flex items-center gap-2">
-                      <SlidersHorizontal className="size-3.5 text-[var(--mute)]" />
-                      <span>{lang === 'zh' ? '四角色模型与视觉设置' : 'Model & Vision Settings'}</span>
-                    </span>
-                  </Command.Item>
-                  {onOpenLanPairing ? (
-                    <Command.Item
-                      value="lan pair mobile qr phone tablet 手机 平板 配对 二维码"
-                      onSelect={() => runAndClose(onOpenLanPairing)}
-                    >
-                      <span className="flex items-center gap-2">
-                        <Smartphone className="size-3.5 text-[var(--accent)]" />
-                        <span>{lang === 'zh' ? '手机 / 平板局域网扫码配对' : 'LAN Mobile Pairing (QR)'}</span>
-                      </span>
-                    </Command.Item>
-                  ) : null}
-                  {onToggleZen ? (
-                    <Command.Item
-                      value="zen focus mode 专注模式 极简"
-                      onSelect={() => runAndClose(onToggleZen)}
-                    >
-                      <span className="flex items-center gap-2">
-                        <Maximize2 className="size-3.5 text-[var(--good)]" />
-                        <span>{lang === 'zh' ? '切换 Zen 专注模式' : 'Toggle Zen Focus Mode'}</span>
-                      </span>
-                    </Command.Item>
-                  ) : null}
-                </Command.Group>
-              </Command.List>
-              <div className="flex items-center justify-between border-t border-[var(--line)]/80 bg-[var(--side)]/45 px-4 py-2 text-[10px] text-[var(--mute)]">
-                <div className="flex items-center gap-2.5">
-                  <span className="inline-flex items-center gap-1">
-                    <kbd className="cc-kbd">↑</kbd>
-                    <kbd className="cc-kbd">↓</kbd>
-                    <span>{lang === 'zh' ? '移动' : 'Move'}</span>
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <kbd className="cc-kbd">↵</kbd>
-                    <span>{lang === 'zh' ? '执行' : 'Select'}</span>
-                  </span>
-                  <span className="inline-flex items-center gap-1">
-                    <kbd className="cc-kbd">Esc</kbd>
-                    <span>{lang === 'zh' ? '关闭' : 'Close'}</span>
-                  </span>
-                </div>
-                <span className="font-mono text-[var(--accent)]">Cram Coach 5.0</span>
-              </div>
-            </Command>
-          </motion.div>
-        </div>
-      ) : null}
-    </AnimatePresence>
-  );
+  if (!open) return null;
+  return <div className={'nw-shade nw-command-shade ' + zClass} onClick={e => { if (e.currentTarget === e.target) onClose(); }}>
+    <div ref={dialog} role="dialog" aria-modal="true" aria-label={zh ? '搜索与命令' : 'Search and commands'}
+      data-testid="search-modal" className="nw-sheet nw-command cc-cmdk-root">
+      <Command label={zh ? '搜索与命令' : 'Search and commands'} shouldFilter={false} loop>
+        <header>
+          {pending ? <Loader2 className="animate-spin" /> : <Search />}
+          <Command.Input ref={search} value={query} maxLength={500} data-autofocus onValueChange={value => { setConsent(''); setQuery(value); }}
+            onCompositionStart={() => { setConsent(''); setComposing(true); }} onCompositionEnd={() => setComposing(false)}
+            placeholder={zh ? '搜索资料、考点或命令' : 'Search pages, topics and commands'} />
+          <button className="nw-btn" aria-pressed={all} data-testid="search-scope" onClick={() => { setConsent(''); setAll(v => !v); search.current?.focus(); }}>
+            {all ? (zh ? '全部课程' : 'All courses') : (zh ? '当前课程' : 'This course')}</button>
+          <button className="nw-icon" onClick={onClose} aria-label={zh ? '关闭' : 'Close'}><X /></button>
+        </header>
+        {externalEmbedding && !commandsOnly && <label className="nw-search-permission">
+          <input type="checkbox" checked={remote} disabled={!shouldSearch} data-testid="search-remote"
+            onChange={e => setConsent(e.target.checked ? selection : '')} />
+          <span>{zh ? '仅本次检索允许将查询和课程片段发送到 ' : 'For this query only, send search text and course excerpts to '}
+            <bdi>{externalEmbedding}</bdi></span>
+        </label>}
+        <Command.List>
+          <Command.Empty>{pending ? (zh ? '搜索中…' : 'Searching…') : result?.failed
+            ? (zh ? '无法查询资料，请检查本机连接。' : 'Search unavailable. Check the local connection.')
+            : (zh ? '没有匹配项，请换个关键词。' : 'No results. Try another keyword.')}</Command.Empty>
+          {!!result?.hits.length && <Command.Group heading={(all ? (zh ? '跨课资料' : 'All course pages') : (zh ? '本课资料' : 'Course pages')) +
+            (result.truncated ? (zh ? ' · 部分结果' : ' · Partial results') : '')}>
+            {result.hits.map((hit, i) => {
+              const cite = hit.cite ?? hit.filename + ' p.' + hit.num;
+              return <Command.Item key={hit.id + '-' + i} value={'page-' + hit.id} data-testid="search-result" onSelect={() => run(() => {
+                if (hit.course && hit.course !== course) p.onSelectCourse(hit.course);
+                p.onJumpToPage(hit.id, cite);
+              })}>
+                <FileText /><span><b>{[hit.course || course, hit.tier, hit.anchor || hit.title || hit.filename].filter(Boolean).join(' · ')}</b>
+                  <span>{(hit.excerpt || hit.body || '').slice(0, 220)}</span></span>
+                <small title={cite}>{hit.status === 'archived' ? (zh ? '归档 · ' : 'Archived · ') : ''}{cite}</small>
+              </Command.Item>;
+            })}
+          </Command.Group>}
+          {group(zh ? '前往' : 'Go to', actions)}
+          {group(zh ? '工具与导出' : 'Tools and exports', utilities.flatMap(([id, cn, en, icon, task, active]) =>
+            archived && active ? [] : [{ id, text: zh ? cn : en, keywords: [id, cn, en].join(' '), icon, run: task }]))}
+          {!commandsOnly && group(zh ? '切换课程' : 'Courses', courses.map(c => ({
+            id: 'course-' + c.name, icon: BookOpen, text: c.name, hint: c.status === 'archived' ? (zh ? '归档' : 'Archived') :
+              c.name === course ? (zh ? '当前' : 'Current') : c.term, run: () => p.onSelectCourse(c.name),
+          })))}
+          {!commandsOnly && !archived && group(zh ? '考点' : 'Topics', (p.outline?.concepts ?? []).map(c => ({
+            id: 'concept-' + c.id, text: c.title, hint: c.chapter, icon: Target, run: () => p.onSelectConcept(c.id),
+          })), q ? 50 : 10)}
+          {!commandsOnly && !archived && group(zh ? '透镜' : 'Lenses', p.lenses.map(l => ({
+            id: 'lens-' + l.id, text: l.title, hint: l.category, icon: Sparkles, keywords: l.summary, run: () => p.onRunLens(l.id),
+          })))}
+          {!result?.hits.length && !commandsOnly && group(zh ? '原页索引' : 'Page index', anchors.map(a => ({
+            id: 'anchor-' + a.id, icon: FileText, text: a.anchor, hint: a.filename + ' p.' + a.num,
+            run: () => p.onJumpToPage(a.id, a.filename + ' p.' + a.num),
+          })), 10)}
+        </Command.List>
+        <footer><span>{zh ? '↑ ↓ 移动　↵ 打开　Esc 关闭' : '↑ ↓ Move　↵ Open　Esc Close'}</span>
+          <span>{zh ? '输入 > 加空格仅搜命令' : 'Type > and space for commands'}</span></footer>
+      </Command>
+    </div>
+  </div>;
 }

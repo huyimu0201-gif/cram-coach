@@ -134,7 +134,7 @@ async function request<T>(
 // Only read-only navigation data is eligible for stale replay.
 const navigation = new Set(['tree', 'graph', 'outline', 'review_queue', 'mistake_radar']);
 const reads = new Set([
-  'courses', 'settings', 'lens_list', 'overview', 'dashboard', 'exam_lock', 'poll',
+  'courses', 'info', 'settings', 'lens_list', 'overview', 'dashboard', 'exam_lock', 'poll',
   'doctor', 'check_update', 'pause', 'resume', 'concept', 'page', 'status', 'tutor_state',
   'folders', 'issues', 'paper_sources', 'ingest_preview', 'mock_get', 'mock_disputes',
   'file_tiers', 't0_mastery', 'search_evidence', 'home_summary', 'lens_export',
@@ -202,12 +202,12 @@ export async function apiPost<T = unknown>(
   return data;
 }
 
-async function route<T>(path: string, course?: string, body?: object): Promise<T> {
+async function route<T>(path: string, course?: string, body?: object, signal?: AbortSignal): Promise<T> {
   const write = body && path !== '/api/lan/pair';
   if (write) clearStudyCache(course);
   const res = await courseTransfer(course ?? '', path, body ? {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-  } : { cache: 'no-store' });
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), ...(signal && { signal }),
+  } : { cache: 'no-store', ...(signal && { signal }) });
   if (write) clearStudyCache(course);
   return res.json();
 }
@@ -246,9 +246,10 @@ export const studyApi = {
     route<NodeDigest>('/api/course/node-digest/summarize', course, { course, concept_id: conceptId }),
   lanInfo: () => route<LanInfo>('/api/lan/info'),
   pairLan: (pin: string) => route<{ ok: true }>('/api/lan/pair', undefined, { pin }),
-  mobileSnapshot: (course: string) =>
-    route<MobileSnapshot>('/api/mobile/snapshot/' + encodeURIComponent(course), course),
-  syncEvents: (events: MobileEvent[]) => route<SyncEventsResult>('/api/mobile/sync-events', undefined, { events }),
+  mobileSnapshot: (course: string, timezone?: string, signal?: AbortSignal) =>
+    route<MobileSnapshot>('/api/mobile/snapshot/' + encodeURIComponent(course)
+      + (timezone ? '?timezone=' + encodeURIComponent(timezone) : ''), course, undefined, signal),
+  syncEvents: (events: MobileEvent[], signal?: AbortSignal) => route<SyncEventsResult>('/api/mobile/sync-events', undefined, { events }, signal),
   home: (options: StudyMode & { minutes?: number } = {}) =>
     apiPost<HomeSummary>('home_summary', { ...options }),
   overview: (options: StudyMode & { minutes?: number } = {}) =>
@@ -272,14 +273,14 @@ export const studyApi = {
     apiPost<PracticeState>('drill', { course, question_id, concept_id, ...options }),
   next: (course: string, options: DrillOptions & { lang?: Lang } = {}) =>
     apiPost<PracticeState>('next', { course, ...options }),
-  reviewQueue: (course: string, options: DrillOptions & { limit?: number } = {}) =>
+  reviewQueue: (course: string, options: DrillOptions & { limit?: number; focus_card_id?: number } = {}) =>
     apiPost<{ cards: SrsCard[] }>('review_queue', { course, ...options }),
   review: (course: string, input: ReviewInput) =>
     apiPost<{ card: SrsCard; metrics?: Pick<PracticeSrsMeta, 'duration_ms' | 'confidence' | 'calibration_gap'> }>('review', { course, ...input }),
   grade: (course: string, answer: string, options: Partial<Omit<ReviewInput, 'card_id'>> & { lang?: Lang } = {}) =>
     apiPost<PracticeState>('grade', { course, answer, ...options }),
   searchEvidence: (course: string, query: string, concept_id?: number) =>
-    apiPost<EvidenceSearch>('search_evidence', { course, query, concept_id }),
+    apiPost<EvidenceSearch>('search_evidence', { course, query, concept_id, embedding_destination: '' }),
   exportLenses: (id?: string) => apiPost<LensBundle>('lens_export', { id }),
   importLenses: (bundle: LensBundle) => apiPost<LensImportResult>('lens_import', { bundle }),
 };
@@ -645,7 +646,7 @@ function triggerBlobDownload(blob: Blob, filename: string) {
 }
 
 function safeFileName(raw: string): string {
-  return raw.replace(/[^\w\u4e00-\u9fa5-]+/g, '_') || 'cram-coach';
+  return raw.replace(/[^\w\u4e00-\u9fa5-]+/g, '_') || 'naiwa-coach';
 }
 
 export async function downloadAnkiPackage(course: string): Promise<'ok' | 'no_cards'> {
@@ -712,7 +713,7 @@ export async function downloadSnapshot(course?: string): Promise<void> {
   const blob = await res.blob();
   const name = course
     ? `${safeFileName(course)}-snapshot.zip`
-    : 'cram-coach-library-snapshot.zip';
+    : 'naiwa-coach-library-snapshot.zip';
   triggerBlobDownload(blob, name);
 }
 

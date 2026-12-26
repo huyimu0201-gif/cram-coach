@@ -870,7 +870,17 @@ def dispatch(
     submitted_at = _now().isoformat()
     items = _items(db, exam)
     dual = _dual(data, bool(exam["dual_grade"]))
-    text_only = data.get("text_only", False)
+    # A job may need handwriting recognition without permission to send any
+    # exam text to a grader. Legacy async clients omit tier for core grading.
+    tier = data.get("tier", "core")
+    if tier == "local":
+        model = None
+        dual = False
+    elif model and tier not in ("core", "light"):
+        raise ValueError("Invalid grading tier")
+    # New local-tier submissions opt into transcription with an explicit
+    # text_only=False. Older tiers retain their existing photo semantics.
+    text_only = data.get("text_only", tier == "local")
     if type(text_only) is not bool:
         raise ValueError("Expected boolean text_only")
     has_drafts = any(q["media_id"] for q in items)
@@ -884,7 +894,6 @@ def dispatch(
         if not text_only:
             _transcribe(items, recognize)
         if model:
-            tier = data.get("tier", "core")
             online = _online(model, items, tier)
             if dual and online:
                 subjective = [
@@ -910,7 +919,7 @@ def dispatch(
             if online
             else "双模型阅卷不可用，本次采用本地核分。"
         )
-    elif has_drafts and not text_only and not online:
+    elif has_drafts and not text_only and not online and tier != "local":
         warnings.append("手写内容已转写，阅卷模型不可用，本次采用本地核分。")
     _grade(db, exam, items, online, auxiliary, data.get("lang") == "en", zone)
     report = _report(db, exam, len(online), " ".join(warnings))

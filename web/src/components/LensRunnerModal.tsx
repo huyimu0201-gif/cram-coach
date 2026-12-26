@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { apiPost } from '@/lib/api';
+import { hasModel, modelProvider, providerName } from './preferences/modelPrivacy';
 import { getLensAsset } from '@/lib/assets';
 import { useOverlayLayer } from '@/lib/overlayStack';
 import { useStore, useWorkspace } from '@/lib/workspaceStore';
@@ -157,7 +158,7 @@ export function LensRunnerModal({
   const [probeRound, setProbeRound] = useState(0);
   const [probeComplete, setProbeComplete] = useState(false);
 
-  const isOnlineModel = Boolean(settings && settings.core !== 'offline');
+  const reasoningEnabled = hasModel(settings, 'reasoning');
   const activeLens = lenses.find((l) => l.id === lensId) ?? null;
   const isSocratic = lensId === 'socratic_probe';
 
@@ -198,7 +199,7 @@ export function LensRunnerModal({
         return;
       }
 
-      const online = opts.overrideOnline ?? (useAi && isOnlineModel);
+      const online = reasoningEnabled && (opts.overrideOnline ?? useAi);
       setBusy(true);
       try {
         let res: LensRunResponse | null = null;
@@ -243,7 +244,7 @@ export function LensRunnerModal({
       activeLens?.title,
       compareTarget,
       course,
-      isOnlineModel,
+      reasoningEnabled,
       lang,
       lensId,
       message,
@@ -264,6 +265,7 @@ export function LensRunnerModal({
     setTopic(target.topic ?? '');
     setCompareTarget(target.compareTarget ?? '');
     setMessage('');
+    setUseAi(false);
     setHistory([]);
     setProbeId(null);
     setProbeRound(0);
@@ -411,14 +413,14 @@ export function LensRunnerModal({
                 />
               )}
 
-              {isOnlineModel ? (
+              {reasoningEnabled && settings ? (
                 <label className="inline-flex items-center gap-1 text-[11px] text-[var(--mute)] cursor-pointer shrink-0">
                   <input
                     type="checkbox"
                     checked={useAi}
                     onChange={(e) => setUseAi(e.target.checked)}
                   />
-                  <span>{lang === 'zh' ? '模型推理' : 'Use AI'}</span>
+                  <span>{lang === 'zh' ? '模型推理' : 'Use AI'} · {providerName(modelProvider(settings, 'reasoning'), lang)}</span>
                 </label>
               ) : null}
 

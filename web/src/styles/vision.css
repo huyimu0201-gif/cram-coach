@@ -1,0 +1,13 @@
+.nw-vision { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-section); }
+.nw-vision .nw-input { font-size: 15px; min-height: var(--control-h); line-height: 1.7; }
+.nw-vision textarea.nw-input { margin-top: 8px; }
+.nw-vision .surface-card { min-width: 0; }
+.nw-vision .surface-card button { min-height: var(--control-h); }
+.nw-vision .surface-card > div:has(> textarea) { padding: 4px; }
+.nw-vision .nw-vision-privacy { font-size: 13px; padding-block: 3px; }
+.nw-vision .nw-input::placeholder { color: var(--mute); }
+.nw-vision .surface-card.cc-reading-prose { min-height: 470px; display: grid; grid-template-columns: minmax(0,1fr); }
+.nw-vision .cc-md { line-height: var(--reading-leading); }
+@media (max-width: 1023px) {
+  .nw-vision .surface-card.cc-reading-prose, .nw-vision .surface-card.cc-reading-prose > div { min-height: 164px; }
+}

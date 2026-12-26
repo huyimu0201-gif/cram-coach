@@ -1,13 +1,17 @@
 {
-  "name": "Cram Coach",
-  "short_name": "Cram Coach",
+  "name": "NaiWa Coach",
+  "short_name": "NaiWa Coach",
   "lang": "zh-CN",
+  "id": "/",
+  "description": "本地课程与离线口袋复习",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
   "theme_color": "#090b10",
   "background_color": "#090b10",
   "icons": [
+    { "src": "/assets/app-icon-192.png", "type": "image/png", "sizes": "192x192" },
+    { "src": "/assets/app-icon.png", "type": "image/png", "sizes": "512x512" },
     { "src": "/favicon.ico", "type": "image/x-icon" },
     { "src": "/assets/mascot-welcome.webp", "type": "image/webp", "sizes": "512x512" }
   ]

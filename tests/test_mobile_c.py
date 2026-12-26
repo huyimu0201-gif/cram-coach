@@ -6,7 +6,8 @@ import sys
 from threading import Thread
 
 import pytest
-from cram_coach import cli, db, lan, providers, service, web
+from cram_coach import cli, db, lan, media, mobile, providers, service, web
+from cram_coach.demo_data import diagram
 
 
 @pytest.fixture
@@ -55,6 +56,25 @@ def atlas(tmp_path, monkeypatch):
             thread.join()
 
 
+def test_idle_disconnect_is_quiet_but_inflight_reset_is_not(monkeypatch):
+    handler = object.__new__(web.Handler)
+
+    def reset(self):
+        raise ConnectionResetError
+
+    monkeypatch.setattr(web.BaseHTTPRequestHandler, "handle_one_request", reset)
+    handler.handle_one_request()
+    assert handler.close_connection
+
+    def inflight(self):
+        self.raw_requestline = b"GET / HTTP/1.1"
+        raise ConnectionResetError
+
+    monkeypatch.setattr(web.BaseHTTPRequestHandler, "handle_one_request", inflight)
+    with pytest.raises(ConnectionResetError):
+        handler.handle_one_request()
+
+
 def test_lan_pairing(atlas, tmp_path, monkeypatch):
     monkeypatch.setattr(sys, "argv", ["cram-coach", "serve", "--lan"])
     assert cli.arguments()["lan"]
@@ -82,6 +102,7 @@ def test_lan_pairing(atlas, tmp_path, monkeypatch):
             local_thread.join()
     path = "/api/mobile/snapshot/Atlas"
     assert atlas("/api/lan/info", remote=True)[0] == 403
+    assert atlas("/api/mobile/courses", remote=True)[0] == 403
     info = atlas("/api/lan/info")[1]
     assert info["enabled"] is True
     assert atlas("/api/home-summary")[1]["lan_enabled"] is True
@@ -97,6 +118,14 @@ def test_lan_pairing(atlas, tmp_path, monkeypatch):
     assert atlas(pair, dict(pin=pin), True)[0] == 403
     cookie = cookie.split(";")[0]
     assert atlas(path, None, True, cookie)[0] == 200
+    zoned = atlas(path + "?timezone=Asia%2FTokyo", None, True, cookie)[1]
+    assert len(zoned["scope_id"]) == 32
+    assert atlas("/api/mobile/courses", None, True, cookie)[1] == {
+        "courses": [{"name": "Atlas", "locked": False, "scope_id": zoned["scope_id"]}]
+    }
+    assert zoned["daily"]["timezone"] == "Asia/Tokyo"
+    assert zoned["daily"]["items"][0]["kind"] == "t0_attempt"
+    assert atlas(path + "?timezone=Unknown%2FZone", None, True, cookie)[0] == 400
     assert atlas("/api", dict(action="courses"), True, cookie)[0] == 403
     assert atlas("/api/course/node-digest/summarize", {}, True, cookie)[0] == 403
     assert atlas("/api/mobile/sync-events", dict(events=[]), True, cookie)[0] == 200
@@ -148,8 +177,153 @@ def test_mobile_replay(atlas, tmp_path):
     assert atlas(path)[1]["red_cards"]
     body = dict(course="Atlas", status="archived", term="2026-Fall")
     assert atlas("/api/course/status", body)[1]["status"] == "archived"
+    assert atlas("/api/mobile/courses")[1] == {"courses": []}
+    assert atlas(path)[0] == 404
     assert atlas(url, dict(events=batch))[1]["duplicates"] == ["a", "c"]
     assert atlas(url, dict(events=[dict(event, event_id="new")]))[0] == 404
+
+
+def test_daily_snapshot_is_read_only_and_replays_uncarded_tasks_once(tmp_path):
+    service.handle(tmp_path, "demo")
+    queue = service.handle(tmp_path, "priority_queue", "Orbit", timezone="UTC")
+    with closing(db.connect(tmp_path)) as conn:
+        before = tuple(
+            conn.execute("SELECT * FROM courses WHERE name='Orbit'").fetchone()
+        )
+        changes = conn.total_changes
+        snap = mobile.snapshot(conn, "Orbit", timezone="UTC")
+        assert conn.total_changes == changes
+        conn.rollback()
+        assert snap["daily"]["date"] == queue["date"]
+        items = snap["daily"]["items"]
+        assert [x["qid"] for x in items] == [x["question_id"] for x in queue["queue"]]
+        assert all(x["kind"] == "daily_review" for x in items)
+        event = dict(
+            kind="daily_review",
+            event_id="pocket-1",
+            qid=items[0]["qid"],
+            course="Orbit",
+            mastery_level=4,
+            closed_book=True,
+            confidence=0.75,
+            duration_ms=1234,
+            recall_score=1,
+            timezone="UTC",
+            occurred_at=(datetime.now(UTC) - timedelta(minutes=3)).isoformat(),
+        )
+        with pytest.raises(ValueError):
+            mobile.sync_events(
+                conn, [event, dict(event, event_id="x", recall_score=0.3)]
+            )
+        with pytest.raises(LookupError):
+            mobile.sync_events(conn, [event, dict(event, event_id="x", course="Atlas")])
+        assert conn.execute("SELECT count(*) FROM mobile_events").fetchone()[0] == 0
+        assert mobile.sync_events(conn, [event]) == dict(
+            accepted=["pocket-1"], duplicates=[]
+        )
+        assert mobile.sync_events(conn, [event]) == dict(
+            accepted=[], duplicates=["pocket-1"]
+        )
+        rows = conn.execute(
+            """SELECT l.mastery_level,duration_ms,confidence,calibration_gap,timezone
+               FROM review_logs l JOIN srs_cards s ON s.id=l.card_id WHERE s.course='Orbit'"""
+        ).fetchall()
+        assert [tuple(row) for row in rows] == [(4, 1234, 0.75, -0.25, "UTC")]
+        assert before == tuple(
+            conn.execute("SELECT * FROM courses WHERE name='Orbit'").fetchone()
+        )
+        fresh = mobile.snapshot(conn, "Orbit")
+        assert any(
+            x["kind"] == "review" and x["question"]["qid"] == event["qid"]
+            for x in fresh["daily"]["items"]
+        )
+        conn.rollback()
+        with conn:
+            conn.execute("UPDATE file_tiers SET tier='T0' WHERE course='Orbit'")
+        with pytest.raises(LookupError):
+            mobile.sync_events(conn, [dict(event, event_id="wrong-path")])
+        assert conn.execute("SELECT count(*) FROM t0_events").fetchone()[0] == 0
+
+
+def test_mobile_scope_moves_on_rename_and_rotates_on_restore(atlas):
+    path = "/api/mobile/snapshot/"
+    first = atlas(path + "Atlas")[1]
+    scope = first["scope_id"]
+    event = dict(
+        kind="t0_attempt",
+        course="Atlas",
+        scope_id=scope,
+        qid=first["t0_questions"][0]["qid"],
+        correct=False,
+        event_id="before-rename",
+    )
+    sync = "/api/mobile/sync-events"
+    assert atlas(sync, dict(events=[event]))[0] == 200
+    assert atlas("/api/course/rename", dict(course="Atlas", new_name="Orion"))[0] == 200
+    assert atlas(path + "Orion")[1]["scope_id"] == scope
+    # Lost acknowledgement vs unknown outcomes: both preserve the original payload.
+    assert atlas(sync, dict(events=[event]))[1]["duplicates"] == ["before-rename"]
+    assert atlas(sync, dict(events=[dict(event, course="Orion")]))[0] == 400
+    late = dict(event, event_id="late")
+    assert atlas(sync, dict(events=[late]))[1]["accepted"] == ["late"]
+    snapshot = atlas("/api/backups/create", {})[1]["snapshot"]
+    restored = atlas(
+        "/api/backups/restore", dict(snapshot_id=snapshot["snapshot_id"], confirm=True)
+    )[1]
+    assert restored["undo_snapshot_id"]
+    scope2 = atlas(path + "Orion")[1]["scope_id"]
+    assert scope != scope2
+    assert atlas(sync, dict(events=[late]))[1]["duplicates"] == ["late"]
+    stale = dict(event, course="Orion", event_id="offline")
+    fresh = dict(stale, event_id="fresh", scope_id=scope2)
+    assert atlas(sync, dict(events=[fresh, stale]))[0] == 404
+    assert atlas(sync, dict(events=[fresh]))[1]["accepted"] == ["fresh"]
+    # A v1 event remains valid without the new field.
+    del stale["scope_id"]
+    assert atlas(sync, dict(events=[stale]))[1]["accepted"] == ["offline"]
+
+
+def test_phone_concept_review_respects_book_mode_and_course_scope(tmp_path):
+    folder = tmp_path / "notes"
+    folder.mkdir()
+    (folder / "notes.md").write_text(
+        "# Volume\nThe unit cube has six faces.", encoding="utf8"
+    )
+    data = tmp_path / "data"
+    service.handle(data, "ingest", "Volume", path=folder)
+    service.handle(data, "setup", "Volume", mode="open")
+    with closing(db.connect(data)) as conn:
+        snap = mobile.snapshot(conn, "Volume")
+        conn.rollback()
+        item = snap["daily"]["items"][0]
+        assert item["kind"] == "daily_review" and item["concept_id"]
+        event = dict(
+            kind="daily_review",
+            course="Volume",
+            concept_id=item["concept_id"],
+            event_id="concept",
+            closed_book=True,
+            mastery_level=4,
+        )
+        with pytest.raises(ValueError):
+            mobile.sync_events(conn, [dict(event, qid=1)])
+        mobile.sync_events(conn, [event])
+        assert conn.execute("SELECT mastery_level FROM review_logs").fetchone()[0] == 1
+
+
+def test_daily_capture_only_exposes_prompts_that_can_be_read_offline(tmp_path):
+    service.handle(tmp_path, "setup", "Notes")
+    with closing(db.connect(tmp_path)) as conn, conn:
+        image = media.upload(conn, "Notes", "image/png", diagram("question"))
+    service.handle(tmp_path, "quick_capture", "Notes", media_id=image["id"])
+    with closing(db.connect(tmp_path)) as conn:
+        assert mobile.snapshot(conn, "Notes")["daily"]["items"] == []
+    item = service.handle(tmp_path, "quick_capture", "Notes", text="7+5", answer="12")
+    with closing(db.connect(tmp_path)) as conn:
+        [task] = mobile.snapshot(conn, "Notes")["daily"]["items"]
+        assert task["qid"] == item["question_id"]
+        assert task["question"]["label"] == "自测"
+        assert task["question"]["answer"] == "12"
 
 
 def test_node_digest(atlas, tmp_path, monkeypatch):

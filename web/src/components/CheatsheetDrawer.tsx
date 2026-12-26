@@ -278,7 +278,7 @@ export function CheatsheetDrawer({
                     <h1 className="text-lg font-bold text-[var(--ink)]">
                       {course} · {sheetMode === 'closed' ? (lang === 'zh' ? '闭卷考前速查' : 'Closed Sheet') : lang === 'zh' ? '开卷索引速查' : 'Open Sheet'}
                     </h1>
-                    <span className="font-mono text-[10px] text-[var(--mute)]">Cram Coach 5.0 · A4</span>
+                    <span className="font-mono text-[10px] text-[var(--mute)]">NaiWa Coach · A4</span>
                   </div>
 
                   <div className="cheatsheet-print-a4">

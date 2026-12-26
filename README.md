@@ -1,175 +1,66 @@
-<p align="center"><img src="docs/assets/app-icon.png" width="96" alt="Cram Coach"></p>
-<h1 align="center">Cram Coach 5.0</h1>
-<p align="center">
-  <a href="README.md">English</a> |
-  <a href="README_CN.md">简体中文</a>
-</p>
+# NaiWa Coach
 
-[CI](https://github.com/huyimu0201-gif/cram-coach/actions/workflows/ci.yml)
-[Python 3.11+](pyproject.toml)
-[MIT](LICENSE)
-Local-First
-[Strict CSP](cram_coach/web.py)
+[简体中文](README_CN.md) · [使用手册](使用手册.md) · [Agent guide](AGENT_GUIDE.md) · [GitHub](https://github.com/huyimu0201-gif/NaiWa-coach) · [MIT](LICENSE)
 
-![Milk Frog at the study desk](docs/assets/github-hero.webp)
+**Open your notes, see what to practice next, and check every answer against its source.** NaiWa Coach is a local-first study workspace for exam preparation. It turns your own lecture files and past papers into a daily queue, step-by-step lessons, timed exams and spaced reviews. The core study loop runs on your computer without an account or an API key.
 
-**What should you review tonight?** Start with a missed question. Find the exact page, check the prerequisite you missed and try again from memory. Cram Coach keeps your notes, attempts and schedule in a local SQLite workspace. The built-in lessons and review queue work offline.
+![NaiWa Coach in Alabaster with the 15-minute set, timed reviews and an exam forecast](docs/assets/shot-today-en.webp)
 
-## How a mistake becomes a review plan
+## Try it with a demo
 
-![Cram Coach 5.0 Architecture](docs/assets/architecture-banner.webp)
-
-```mermaid
-flowchart LR
-  A[Notes and past papers] --> B[Topics with page references]
-  B --> C[Predict and solve]
-  C --> D[Check against the rubric]
-  D --> E[Trace weak prerequisites]
-  E --> F[Spaced review]
-  F --> C
-  E --> G[Exam Night Kit]
-```
-
-**Tomorrow's exam** · Start the demo and [download the Atlas kit](http://127.0.0.1:8765/export/exam-kit/Atlas). Save one offline HTML file with a reference sheet, weak chains, up to ten recurring L2 mistakes and a premortem checklist. Read it on your phone or print in three columns on A4. Long courses can span several sheets.
-
-**Focused practice** · Use `only_mistakes` and `min_stars` together to review high-priority mistakes. Share a custom lens as JSON with `lens_export` and `lens_import`. Check templates for personal information before sharing. See the [v5 API contract](API_V5_CONTRACT.md) for request bodies.
-
-## Installation and upgrades
-
-1. **One-line `pip` install (cross-platform, no Node.js/Bun required)** · The prebuilt web bundle is included:
-   ```sh
-   pip install git+https://github.com/huyimu0201-gif/cram-coach.git && cram-coach serve
-   ```
-   To upgrade later, add `--upgrade`:
-   ```sh
-   pip install --upgrade git+https://github.com/huyimu0201-gif/cram-coach.git
-   ```
-2. **Source clone** · Clone the repository, then double-click `start.bat` on Windows (run `.\create_shortcut.ps1` in PowerShell to add the desktop icon) or install editable with Python 3.11+ (SQLite FTS5 trigram support):
-   ```sh
-   git clone https://github.com/huyimu0201-gif/cram-coach.git
-   cd cram-coach
-   python -m pip install -e .
-   python -m cram_coach serve --demo
-   ```
-   To upgrade a source checkout, run `git pull`.
-3. **Windows standalone single-file build** · Download `Cram-Coach.exe` from GitHub Releases and double-click to run with zero setup, or build your own locally with `.\build_exe.ps1` (see the build instructions below).
-4. **Terminal MCP / Skill direct integration** · Register Cram Coach as a local stdio MCP server (`cram-coach mcp`) and load `skills/cram-coach/SKILL.md` directly inside Codex CLI, Claude Code, Cursor, or Claude Desktop (see [MCP & Skill](#mcp--skill) below).
-
-> **Manual update check** · The bottom of the Settings drawer includes a manual **Check for updates** button. Cram Coach makes zero background network calls by default; clicking the button checks your version against GitHub Releases.
-
-Open [the workspace](http://127.0.0.1:8765). Try Orbit for formulas, Harbor for recall or Atlas for illustrated mistakes. Load the separate fictional Sentinel workbook with `python -m cram_coach demo -c Sentinel`. Omit `--demo` to start with your own workspace. Use `--no-open` to suppress browser launch.
-
-## Local AI & four-role routing
-
-Keep offline mode for private material—lessons, FSRS review, and mocks work with zero API keys. When you want AI assistance, open Settings and click **One-Click Detect Local CLI / Ollama & API**. Cram Coach automatically fetches the real available model list and supported thinking-effort levels from signed-in local CLIs, local Ollama, and configured-key OpenAI-compatible APIs (OpenAI / DeepSeek / OpenRouter, etc.), then generates a four-role recommendation (**Index / Reasoning / Vision / Auxiliary**, keeping **Core / Light** as top-level fallbacks) prioritized by reasoning quality.
-
-- **Signed-out CLIs**: the detection card displays the exact terminal login command—sign in and click detect again.
-- **Installed but not on `PATH`**: enter the executable path under **Custom local CLI paths** in Settings (`where <cli>` on Windows, `which <cli>` on macOS/Linux) to probe directly.
-- **Privacy boundary**: CLI and HTTP requests send only explicitly selected content to your chosen provider; image submission requires separate opt-in consent.
-
-| Local AI Tool | Positioning | Official Install |
-|---|---|---|
-| **Ollama** | Pure local offline open-source models | [ollama.com/download](https://ollama.com/download) |
-| **Codex CLI** | OpenAI terminal agent | [github.com/openai/codex](https://github.com/openai/codex) |
-| **Claude Code CLI** | Anthropic terminal agent | [code.claude.com/docs/en/quickstart](https://code.claude.com/docs/en/quickstart) |
-| **Antigravity CLI / `agy`** | Google terminal agent | [antigravity.google/product/antigravity-cli/](https://antigravity.google/product/antigravity-cli/) |
-| **Doubao CLI (`doubao`)** | ByteDance terminal agent | [doubao.com/work/docs/zh-cn/doubao-cli](https://www.doubao.com/work/docs/zh-cn/doubao-cli) |
-
-## Workspace preview
-
-| Cockpit | Guided lesson |
-|---|---|
-| ![Cockpit](docs/assets/shot-cockpit.webp) | ![Guided lesson](docs/assets/shot-tutor.webp) |
-| **Sentinel lenses** | **Onboarding and sprint** |
-| ![Sentinel lenses](docs/assets/shot-cybersec-lenses.webp) | ![Onboarding and sprint](docs/assets/shot-onboarding-blitz.webp) |
-
-## MCP & Skill
-
-Connect Cram Coach to Codex CLI, Claude Code, Cursor, or Claude Desktop over local stdio MCP (`9` built-in tools: `list_courses`, `get_t0_mastery`, `get_weak_chain`, `search_evidence`, `run_lens`, `generate_drill`, `log_mistake_or_srs`, `get_exam_plan`, `export_exam_kit`) together with the bundled coaching skill (`skills/cram-coach/SKILL.md`).
-
-**Recommended — paste one sentence to your AI Agent to auto-setup MCP + Skill:**
-
-```text
-Please register my locally installed Cram Coach as a stdio MCP server named "cram-coach" using command "cram-coach mcp" (if not on PATH, locate my local cram-coach directory and run its venv python -m cram_coach mcp), and load skills/cram-coach/SKILL.md from the repo. After setup, call list_courses once to verify connectivity.
-```
-
-**Or register with a one-line terminal command:**
+Use Python 3.11 or later in a virtual environment. The package includes the built web app and PDF, DOCX and PPTX support. Installing from GitHub also requires Git.
 
 ```sh
-codex mcp add cram-coach -- cram-coach mcp
-claude mcp add cram-coach -- cram-coach mcp
+python -m pip install "git+https://github.com/huyimu0201-gif/NaiWa-coach.git"
+naiwa-coach serve --demo
 ```
 
-Standard MCP JSON config (stdio):
+The server opens [the local workspace](http://127.0.0.1:8765). `--demo` adds missing sample courses and preserves existing names. Choose **Orbit**, select **15 min minimum**, then start the first question. To keep the demo separate, append `--data-dir ./demo-library` to the command and use the same flag each time. Keep library directories outside any source or import folder.
 
-```json
-{"mcpServers":{"cram-coach":{"command":"cram-coach","args":["mcp"]}}}
-```
+- For a normal session use `naiwa-coach serve`. Use `--port 0` to pick a free port or `--no-open` to skip opening a browser.
+- From a checkout, install with `python -m pip install .`. Upgrade a Git installation with `python -m pip install --upgrade "git+https://github.com/huyimu0201-gif/NaiWa-coach.git"` after saving a separate copy of the library.
+- **`naiwa-coach` is the primary command.** `cram-coach` remains a compatible alias. Both use `cram_coach.cli:main`. Reinstall the package to refresh the launchers. The module entry point remains `python -m cram_coach`.
 
-## LAN mobile practice (`cram-coach serve --lan`)
+## A study session
 
-Review on your phone while keeping all data local on your computer:
+| What you need | Where to start |
+| --- | --- |
+| Three minutes before class | **Today → 3 min rescue** selects work that fits. A one-step task asks only for the opening move. Expand the deferred list to see what needs more time or a longer interval. |
+| A plan for the week | Set an exam date and daily hours. Inspect the calendar and the course breakdown. Priority reflects source importance, frequency, points, recurrence and forgetting risk. Moving an item in the current set keeps related tasks together. |
+| Help without the answer | **Tutor** asks for intuition, setup and a solution in sequence. Request a hint for the current step, then test transfer with a variant. Speedrun is available on the local exam day and the day before. |
+| Honest feedback | **Practice** records your prediction before grading. Check your answer beside the reference, open the cited page and label the mistake. A guess, an open book or an early reveal counts against independent recall. |
+| A realistic rehearsal | **Mock exam** can lock access to study aids during a closed paper. Resume autosaved answers after a refresh, flag items and reopen the graded report. The default submission grades text locally. Photo transcription and model assistance are separate choices. |
+| A prerequisite you keep missing | **Knowledge graph** connects weak topics, red cards and FSRS lapses. Follow a path back to the original page. Use the study sheet for a printable index or a targeted review. |
+
+![Obsidian theme showing a three-minute queue and reasons for postponement](docs/assets/shot-obsidian.webp)
+
+**Read the forecast with its coverage.** Current and projected retention cover reviewed cards. The exam forecast assumes no more reviews before the exam. Readiness also includes unseen cards in its denominator. An unavailable estimate is shown as a dash. A positive calibration gap means confidence ran higher than observed accuracy. Local FSRS fitting uses eligible reviews from this course and applies changes only after both training and held-out performance improve.
+
+**Clear a T0 red card** by answering the original question correctly twice in succession, closed-book and without help, with at least four elapsed hours before the retest. Sprint mode preserves the interval. A shuffled choice still maps to its original answer key.
+
+| Guided reasoning in Parchment | Answer comparison in Crystal |
+| --- | --- |
+| [![Current prompt and a hint from Tutor](docs/assets/shot-tutor.webp)](docs/assets/shot-tutor.webp) | [![A perimeter question with the submitted answer and source key](docs/assets/shot-practice.webp)](docs/assets/shot-practice.webp) |
+
+## Bring in your material
+
+Preview a directory with **Import**, review skipped files, then select the course and source tiers. Use T0 for past papers and required content, T1 for lecture notes and T2 for further reading. A question paper and a separate answer document can be split together. Scanned papers require an explicit recognition choice.
 
 ```sh
-cram-coach serve --lan
+naiwa-coach ingest_preview ./notes
+naiwa-coach ingest ./notes -c Workshop --template stem_formula --mode closed
+naiwa-coach issues -c Workshop
+naiwa-coach sync -c Workshop
+naiwa-coach search "area" -c Workshop
+naiwa-coach priority_queue -c Workshop --energy minimum --json
+naiwa-coach cheatsheet -c Workshop --mode open --format html > study-sheet.html
 ```
 
-- **No extra app or browser needed**: with your phone and computer on the same Wi-Fi, open the LAN pairing QR code from the Dynamic Island, scan it directly with your phone's **built-in system camera**, and enter the **6-digit PIN** to start drilling with automatic bidirectional sync (offline practice syncs automatically when back on Wi-Fi).
-- **WeChat scan tip**: if you scan the QR code inside WeChat, tap the top-right menu (`⋯`) and choose **Open in Default Browser** for full PWA and offline cache support.
-- **Security note**: plain `cram-coach serve` binds loopback (`127.0.0.1`) only; `--lan` is an explicit opt-in for trusted local Wi-Fi protected by a 6-digit PIN.
+Use `domain_anchor` for rules and procedures. Import several directories in one call with `ingest lectures exercises -c Workshop`. Sync preserves prior references and deduplicates identical content within the course. `--verify-hash` checks file contents again. By default the importer skips files over 50 MiB and short logs below 300 characters. Review encrypted, damaged, sparse or duplicate files in the import log. Only point it at folders you are authorized to process.
 
-## Build and verify
-
-Run from the repository root. Frontend changes require Bun and Node.js.
-
-```sh
-python -m pip install -e ".[dev]" ruff
-python -m pytest -q
-ruff check .
-python tests/bench_v5.py
-cd web
-bun install --frozen-lockfile
-bun run build
-```
-
-For a Windows single-file build, return to the root in PowerShell. Output goes to `dist/Cram-Coach.exe`.
-
-```powershell
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install . "PyInstaller>=6,<7"
-.\build_exe.ps1
-```
-
-## Learn and practice
-
-Try the second Orbit topic for a complete offline lesson on perimeter, including page citations, equations and a recall check.
-
-Open **Learn** to see files and anchors with linked pages. Self-rate each topic, set the exam date and daily hours, then open the overview. Prerequisites come first. Priority and weakness break ties. The final three days emphasize three-star topics and their prerequisites. The daily plan allocates 50%, 30% and 20% of available minutes to learning, reinforcement and timed practice. It counts today through the eve of the exam, with one session on exam day if needed.
-
-Read sources offline or copy the fenced lesson request. Optional model actions merge batches of page summaries (directory cues, key terms and evidence selected throughout each page), teach from the selected pages (12,000 body characters by default), answer follow-ups and explain from another angle. Follow-ups and re-explanations include card excerpts and up to 12 recent messages, each group capped at 6,000 characters. Your notes stay local. Previous cards and notes displaced by a merge remain in the archive. Click a source badge to verify the page. The recall check compares wording and offers a hint before showing the reference for self-assessment.
-
-Practice starts with up to three nearby questions. With no matching bank, you can request generated questions and review their source. Flag guesses even after a correct answer to keep them in review and on the sheet. The score stays unchanged. Stars are estimates. Saved progress migrates on first open. Back up the data directory before upgrading. Unsent drafts stay in this browser profile.
-
-## Import
-
-```sh
-cram-coach ingest ./notes -c Workshop --template stem_formula --mode closed --exam 2027-06-01 --weights "Exam 70%"
-cram-coach issues -c Workshop
-cram-coach search "orbit" -c Workshop
-cram-coach cheatsheet -c Workshop --mode open --format html > index-sheet.html
-```
-
-Use **domain_anchor** for procedures, rules and commands. Set dates and weights from exam settings. Weights are descriptive. At one day remaining, sprint mode focuses on frequent questions, mistakes and core anchors. Open-book sheets index pages. Closed-book sheets prioritize mistakes. Use the browser download for a UTF-8 file on older PowerShell versions.
-
-Keep source folders separate from the data directory. Imports append snapshots, deduplicate exact bytes within a course and report matches across courses. Use `cram-coach ingest lectures exercises -c Workshop` to add folders and `cram-coach sync -c Workshop` to update changed files. Earlier versions remain available for existing references. Inspect the ledger for skipped, duplicate, encrypted, damaged, sparse and repeated layers. Default limits are 50 MiB per file and 300 characters for short logs. Image transcription is opt-in through a vision-enabled model or CLI. The optional `--safe` filter reads only Markdown or text in paths marked _知识库md, 题库 or question. Inspect and authorize source folders first.
-
-MD, TXT, CSV and JSON are read as text. Use flat YAML scalars, numbered Markdown headings and either a table or labeled lines for questions. See [sample](cram_coach/demo/Orbit/questions.md).
+Markdown, TXT, CSV and JSON are read as text. The [Orbit example](cram_coach/demo/Orbit/questions.md) shows page anchors, questions and answers. To make a small source file, save this as `notes.md`.
 
 ```md
----
-title: Area
-ocr: false
----
 ## Page 8
 Anchor: Area = length × width
 Q: 3 × 4 = ?
@@ -177,75 +68,83 @@ Answer: 12
 Analysis: Count three rows of four.
 ```
 
-PDF, DOCX and PPTX support is included. DOCX uses sections and paragraph boundaries. PPTX includes speaker notes, tables, groups and images. Put a screenshot such as notes.p8.png or notes.p8.jpg beside notes.md. Otherwise the viewer tries notes.pdf, caches a PNG, then falls back to text. Keep originals unchanged for accurate verification. Search uses trigram BM25, title and anchor boosts, and literal matching for one or two characters.
+Keep originals for page verification. A matching image such as `notes.p8.png` beside the Markdown can supply the page view. A saved question is searchable by its prompt. **Ctrl+V** outside an editor opens a preview for pasted text or a PNG/JPEG. Add a reference answer to create a self-test. Saving a clip uses the local index. Image interpretation is a separate action.
+
+## Pocket practice
+
+<table>
+<tr>
+<td width="28%"><img src="docs/assets/shot-pocket.webp" width="260" alt="Offline question with an answer waiting to sync"></td>
+<td width="28%"><img src="docs/assets/shot-pocket-review.webp" width="260" alt="Revealed answer and thumb-accessible rating controls"></td>
+<td valign="top">
+
+1. On trusted Wi-Fi, run `naiwa-coach serve --lan` and open **Pair a phone** on the desktop. Use the displayed address and six-digit PIN.
+2. On the phone, choose a course and wait until the day's pack is saved. Write or select an answer, reveal the reference, then tap a rating or swipe left for a miss and right for a pass. Undo is available while the event is still local and unsent.
+3. Return to the same server and open Pocket. Verify the pending count clears. Interrupted uploads can be retried by event ID. Unmatched events stay separate for inspection.
+
+</td>
+</tr>
+</table>
+
+**For a cold start without a network**, use `naiwa-coach serve --lan --cert chain.pem --key key.pem` with a certificate trusted by the phone that matches the address. Keep the scheme, host, port and browser profile stable. Load the app online first and check offline readiness. Plain HTTP on a LAN can keep an already open page working through a dropout. It cannot provide a reliable offline relaunch. Plain HTTP traffic is unencrypted. Use a trusted network and TLS for real study material.
+
+The phone stores the pack and pending progress in IndexedDB. Sync sends the result, confidence, elapsed time and identifiers. Typed answers stay on the phone. Avoid clearing site data, switching browser profiles or restoring the library before syncing. A replacement library can invalidate the old queue. Export any isolated pending records from Pocket before clearing them.
 
 ## Data and models
 
-Data defaults to ~/.cram-coach. Use --data-dir consistently to isolate profiles. SQLite, cached pages and config.toml are local and unencrypted. Keep them private. The HTTP server is loopback only, for one trusted user. Do not proxy it or use it on a shared host. The normal lesson flow works offline. A command such as `cram-coach ask explain -c Orbit` after intuition, or the web assistant button, explicitly requests supplemental help. Model output cannot advance the lesson or overwrite grades.
-
-```toml
-[providers]
-light = "offline"
-core = "offline"
-light_model = ""
-core_model = ""
-base_url = "https://api.openai.com/v1"
-local_url = "http://127.0.0.1:11434/v1"
-timeout = 180
-context_limit = 12000
-
-[ingest]
-max_mb = 50
-min_log_chars = 300
-page_pattern = '^## (?:Page |第 *)([0-9]+) *页?'
-[ingest.keys]
-title = "title"
-source = "source"
-ocr = "ocr"
-[ingest.anchors]
-domain_anchor = 'Rule|Step|流程'
-```
-
-Optional ingest fields question_pattern, option_pattern, answer_pattern and analysis_pattern accept trusted regexes. Use capture group 1 for question, answer and analysis. Options preserve the whole line. A template name under ingest.anchors selects its anchor regex.
+- **Library.** New profiles use `~/.naiwa-coach`. When there is no new `study.sqlite`, an existing `~/.cram-coach` library is used in place. If both exist the new library wins. Use `--data-dir` to select another. SQLite, cached pages, exports, browser data and `config.toml` are private and unencrypted.
+- **Recovery.** In **Library**, rename or archive a course, undo a deletion for seven days, or inspect backup health. Time Machine retains today and the preceding six local calendar days. A full restore replaces **all courses**, clears stale browser drafts and returns an undo checkpoint. Verify recovery before resuming work. Keep a separate off-device backup. A same-disk snapshot cannot cover disk loss.
+- **Portability.** Export a course bundle, an Anki deck, an Obsidian vault or the full library. Review the scope before importing. Keep model settings, keys and caches outside shared bundles. For a full ZIP replacement sync all phones first.
+- **Scoring limits.** Text matching can miss paraphrases, negation and partly correct explanations. Verify subjective grades on the cited page. Generated explanations and variants require review. A recall estimate describes the model’s expectation and cannot predict an exam score.
 
 ### Pick a connection
 
-Choose a route under **Providers**, save, then run a connection test. The top diagnostic checks CLI flags and Doubao sign-in. CLI tools can contact third-party servers. Only use materials you may share. Windows examples below require a trusted installation source. Inspect downloaded scripts before running them.
+Start with local rules. Review **Settings → Connections** and the task routes before enabling any service. The desktop server listens on loopback by default. Keep it for a single trusted user and avoid exposing it through public proxies.
 
-| Route | Install | Sign in or prepare | Verify |
-|---|---|---|---|
-| [Ollama](https://ollama.com/download) | Install the app | `ollama pull qwen3:4b` | `ollama list`, or use One-Click Detect |
-| [Codex CLI](https://github.com/openai/codex) | `npm install -g @openai/codex` | `codex login` | `codex login status` |
-| [Claude Code CLI](https://code.claude.com/docs/en/quickstart) | `winget install Anthropic.ClaudeCode` | `claude auth login` | `claude auth status` |
-| [Antigravity CLI (`agy`)](https://antigravity.google/product/antigravity-cli/) | Follow official quickstart | `agy login` | `agy --help` |
-| [Doubao CLI](https://www.doubao.com/work/docs/zh-cn/doubao-cli) | `npm install -g @bytedance/doubao-cli` | `doubao auth login` | `doubao auth status --verify` |
-| Custom CLI | Install a trusted tool | Configure `[cli]` below or **Custom local CLI paths** | Select `cli` and test |
-| Offline | No install | Select `offline` | Copy and review the fenced prompt |
+| Route | What can leave the computer |
+| --- | --- |
+| Full-text search, local grading, local FSRS fitting | These paths require no external model. |
+| Local Ollama | Auto-discovery checks the configured loopback service for installed models. It does not download a model. |
+| OpenAI-compatible API | Explicitly configure a compatible endpoint, model ID and, if required, a key bound to that endpoint. Enabled tasks can send prompts, excerpts, answers or selected images. Check overrides for each role. |
+| CLI | A local executable can forward prompts to its signed-in service. Choose a trusted executable and review its account and permissions. |
+| External embeddings | Configure this independently of chat. In the command palette, consent is scoped to the query, course selection and endpoint. External indexing can include course passages. Choose full-text only to disable embeddings. |
 
-For HTTP, create a key with your chosen provider, set the exact compatible base URL and model, then enter the key and save. Use [OpenAI](https://platform.openai.com/api-keys) `https://api.openai.com/v1`, [DeepSeek](https://api-docs.deepseek.com/) `https://api.deepseek.com`, [Gemini](https://ai.google.dev/gemini-api/docs/openai) `https://generativelanguage.googleapis.com/v1beta/openai/` or your trusted gateway's HTTPS base. The client appends `/chat/completions`. Both HTTP routes support SSE. CLI and bridge replies arrive together. Settings return only key presence. The file is private, unencrypted and tied to the endpoint. With environment overrides set both CRAM_COACH_API_KEY and CRAM_COACH_BASE_URL for a custom endpoint. Environment fields take precedence over [web] then [providers]. Light handles diagnostics and rubrics. Core handles lessons, conversations, generation and practice assistance. Suspicious material triggers a local bridge instead. This check is heuristic.
+Use `naiwa-coach doctor` to inspect available commands. A connection test can contact its provider. For disconnected use, disable external routes, select local full-text retrieval and keep scan recognition off. Model output and embedding caches can contain sensitive derivatives. Protect the whole profile. New `NAIWA_COACH_*` environment variables take precedence over corresponding `CRAM_COACH_*` values.
 
-```toml
-[cli]
-command = "my-trusted-model"
-args = []
-input_mode = "stdin"
-strip_ansi = true
-env_passthrough = []
-timeout = 180
+## Keyboard and appearance
+
+Use **Ctrl+K** for cross-course search and commands, `> ` for commands alone, **Alt+1–6** for workspaces, **Esc** to close the current layer and **Ctrl+Enter** to submit supported editors. In practice, **Space** advances the current step or flips a card. Use **0–5** after reveal to rate. Choose Alabaster, Obsidian, Crystal or Parchment, comfortable or compact density, sound and motion in Appearance.
+
+## MCP and development
+
+Use `naiwa-coach mcp` as the local stdio server. The [agent guide](AGENT_GUIDE.md) covers planning, gates and side effects. The [companion skill](skills/cram-coach/SKILL.md) retains its existing directory.
+
+```json
+{"mcpServers":{"naiwa-coach":{"command":"naiwa-coach","args":["mcp"]}}}
 ```
 
-Use doctor for installed flags and the settings connection test for a live check. CLI processes run serially per process with a fresh read-only working directory. This does not confine access elsewhere or prevent a CLI from contacting remote services. Use trusted executables only. Prefer stdin or file with a standalone {file} argument. Explicit arg mode with {prompt} exposes material in process listings. No shell scripts on Windows. Do not run as root.
+From a checkout with Python and Bun, install development dependencies, rebuild the packaged web assets and verify the release.
 
-## Scoring limits
+```sh
+python -m pip install -e ".[dev]"
+cd web
+bun install --frozen-lockfile
+bun test
+bun run build
+cd ..
+ruff check .
+python -m pytest -q
+python tests/audit_release.py
+```
 
-Offline diagnosis draws from up to 25 nonempty pages. Subjective scores match textual points and can miss paraphrases or context. Review against the source. Variants support simple integer arithmetic, choice inversion and focused recall where a reference can be checked. Unknown solutions require manual review. Citations identify source facts, 🟡 marks additions and ⚠️ labels generated or inferred content.
+For browser checks, use a Python environment with Playwright and Chromium. Pass `--python` to select the server interpreter when needed. Run `python tests/browser_wave2.py` and `python tests/browser_pocket.py`. Regenerate these screenshots with `python tests/capture_readme.py --output ./gallery` in a separate output folder. They use the bundled demo, a temporary library and 2× browser rendering. See the [Wave 1 contracts](docs/WAVE1_HANDOFF.md) and [Wave 2 handoff](docs/WAVE2_HANDOFF.md).
 
 ## Credits
 
-[Obsidian Prism](https://github.com/RMvdesi/obsidian-prism), [Codex Prism](https://github.com/XiGuaOhh/codex-prism) and [Transitions.dev](https://transitions.dev/) informed the palettes, glass overlays and motion. All workspace styles were implemented independently.
+[Obsidian Prism](https://github.com/RMvdesi/obsidian-prism), [Codex Prism](https://github.com/XiGuaOhh/codex-prism) and [Transitions.dev](https://transitions.dev/) informed earlier palettes and motion. All workspace styles were implemented independently.
 
 [ZhehanLiu0916](https://github.com/ZhehanLiu0916/final-exam-review-skill) informed self-ratings, six-part teaching, quick checks and time planning. [asukaneko](https://github.com/asukaneko/university-final-review-skill) (MIT) inspired subject-specific explanations, priority estimates and recall. [Fy1ng](https://github.com/Fy1ng/FinalExam-Reviewer-SKILL) informed dependency ordering, completeness checks and confidence states at a conceptual level only. No code, prompts or templates from these repositories were copied. [KaTeX](https://katex.org/) 0.19.1 (MIT) is bundled with its [license](cram_coach/static/vendor/katex/LICENSE).
 
 [ZeKaiNie/universal-examprep-skill](https://github.com/ZeKaiNie/universal-examprep-skill) (MIT) inspired the six stages, provenance, material fences and progress line. [HKUDS/DeepTutor](https://github.com/HKUDS/DeepTutor) (Apache-2.0) informed guided study and provider settings.
 
-Design references include emilkowalski/skills, dip/cmdk, emilkowalski/sonner, barvian/number-flow, Jakubantalik/thinking-orbs, ibelick/prompt-kit and assistant-ui/assistant-ui (MIT), vercel/streamdown (Apache-2.0), siteboon/claudecodeui and midday-ai/midday (AGPL-3.0). See [NOTICE](NOTICE) for attribution. Original code and illustration under [MIT](LICENSE).
+Design references over the life of this project include emilkowalski/skills, dip/cmdk, emilkowalski/sonner, barvian/number-flow, Jakubantalik/thinking-orbs, ibelick/prompt-kit and assistant-ui/assistant-ui (MIT), vercel/streamdown (Apache-2.0), siteboon/claudecodeui and midday-ai/midday (AGPL-3.0). See [NOTICE](NOTICE) for attribution. Original code and illustration under [MIT](LICENSE).

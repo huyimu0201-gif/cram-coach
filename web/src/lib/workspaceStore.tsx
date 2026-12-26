@@ -131,6 +131,14 @@ export function createStudyStore() {
   return {
     cram24h, filters, fileTiers, mastery, redCards, weakChains, home, preview, doctor,
     clearCourse, drillOptions,
+    resetLibrary() {
+      clearCourse();
+      active.clear();
+      preview.set(null);
+      lanInfo.set(null);
+      doctor.set(null);
+      cram24h.set(false);
+    },
     courseStatus, nodeDigest, lanInfo, snapshot,
     async setCourseStatus(course: string, status: CourseStatus, term?: string) {
       const saved = await load(courseStatus, () => studyApi.setCourseStatus(course, status, term));
@@ -211,6 +219,7 @@ export function createCoachModes() {
   }
   return {
     forCourse: (course: string) => entry(course).mode,
+    reset() { entries.clear(); revision++; },
     // Ignore snapshots started before or during a write, including failed saves.
     snapshot() {
       const started = revision;
@@ -240,26 +249,26 @@ export function createCoachModes() {
   };
 }
 
+/** Exactly one top-level tool is visible. Reading a cited page is a drill-down
+ * and intentionally keeps the underlying study / lens draft mounted. */
+export type WorkspacePanel =
+  | { kind: 'command' | 'settings' | 'memory' | 'studio' | 'cheatsheet' | 'onboarding' | 'lanPairing' }
+  | { kind: 'importer'; tab: ImportDrawerTab }
+  | { kind: 'lens'; target: LensRunnerTarget }
+  | { kind: 'bridge'; title: string; prompt: string }
+  | { kind: 'nodeDigest'; course: string; conceptId: number; evergreen: boolean }
+  | { kind: 'capture'; course: string; file?: File; text?: string };
+
 function createWorkspace() {
   return {
     study: createStudyStore(),
     coachModes: createCoachModes(),
     clock: createExamClock(),
     jobs: createStore<Record<string, ActiveJobState>>({}),
-    completion: createStore<{ id: string; label: string; tone: 'good' | 'warn'; at: number } | null>(null),
-    command: createStore(false),
-    importer: createStore<ImportDrawerTab | null>(null),
-    memory: createStore(false),
-    studio: createStore(false),
-    lens: createStore<LensRunnerTarget | null>(null),
-    cheatsheet: createStore(false),
-    settings: createStore(false),
-    onboarding: createStore(false),
-    bridge: createStore<{ title: string; prompt: string } | null>(null),
+    completion: createStore<{ kind?: 'set'; id: string; label: string; tone: 'good' | 'warn'; at: number } | null>(null),
+    panel: createStore<WorkspacePanel | null>(null),
     source: createStore<{ pageId: number; cite: string } | null>(null),
     zenMode: createStore(false),
-    nodeDigestTarget: createStore<{ course: string; conceptId: number } | null>(null),
-    lanPairing: createStore(false),
     mobileDesktopOverride: createStore(false),
   };
 }
@@ -270,10 +279,10 @@ export function WorkspaceProvider({ children }: { children: ReactNode }) {
   const [state] = useState(createWorkspace);
   useEffect(() => {
     const markPrint = () => {
-      document.body.dataset.cheatsheetOpen = state.cheatsheet.get() ? '1' : '0';
+      document.body.dataset.cheatsheetOpen = state.panel.get()?.kind === 'cheatsheet' ? '1' : '0';
     };
     markPrint();
-    const unsubscribe = state.cheatsheet.subscribe(markPrint);
+    const unsubscribe = state.panel.subscribe(markPrint);
     return () => {
       unsubscribe();
       delete document.body.dataset.cheatsheetOpen;

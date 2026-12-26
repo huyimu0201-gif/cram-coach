@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { apiPost } from '@/lib/api';
+import { hasModel, modelProvider, providerName } from './preferences/modelPrivacy';
 import { useLightboxOpenEffect, useOverlayLayer } from '@/lib/overlayStack';
 import { detectSectionTone } from '@/lib/v5Helpers';
 import type {
@@ -89,7 +90,7 @@ export function LittleTutorOverlay({
     setDrawerOpen(false),
   );
 
-  const isOnlineModel = Boolean(settings && settings.core !== 'offline');
+  const reasoningEnabled = hasModel(settings, 'reasoning');
 
   // V5-09: Close selection pill whenever a lightbox opens
   useLightboxOpenEffect(() => {
@@ -101,6 +102,7 @@ export function LittleTutorOverlay({
     setPopover(null);
     setActiveThread(null);
     setRecentThreads([]);
+    setUseAi(false);
     setDrawerOpen(false);
     setSelectedLensId(null);
     setCompareTarget('');
@@ -226,6 +228,7 @@ export function LittleTutorOverlay({
     });
     setActiveThread(null);
     setMessage('');
+    setUseAi(false);
     setPopover(null);
     setDrawerOpen(true);
     window.getSelection()?.removeAllRanges();
@@ -284,7 +287,7 @@ export function LittleTutorOverlay({
 
     setMessage('');
 
-    if (useAi && isOnlineModel) {
+    if (useAi && reasoningEnabled) {
       setBusy(true);
       try {
         const res = await onRunAsyncJob<LittleThread>(
@@ -307,7 +310,7 @@ export function LittleTutorOverlay({
 
     setBusy(true);
     try {
-      const res = await apiPost<LittleThread>('little_ask', payload);
+      const res = await apiPost<LittleThread>('little_ask', { ...payload, offline: true });
       playSound('pebble');
       applyThread(res);
     } catch (err) {
@@ -560,7 +563,7 @@ export function LittleTutorOverlay({
                   lang={lang}
                 />
 
-                {isOnlineModel ? (
+                {reasoningEnabled && settings ? (
                   <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--mute)] cursor-pointer">
                     <input
                       type="checkbox"
@@ -569,8 +572,9 @@ export function LittleTutorOverlay({
                     />
                     <span>
                       {lang === 'zh'
-                        ? '使用已配置模型深入解答 (start)'
-                        : 'Use configured model (async)'}
+                        ? '把选文、问题与必要上下文发给 '
+                        : 'Send the selection, question and relevant context to '}
+                      {providerName(modelProvider(settings, 'reasoning'), lang)}
                     </span>
                   </label>
                 ) : (

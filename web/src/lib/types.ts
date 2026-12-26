@@ -1,6 +1,6 @@
 export type ThemeName = 'alabaster' | 'obsidian' | 'crystal' | 'warm';
 export type Lang = 'zh' | 'en';
-export type MainView = 'dashboard' | 'tutor' | 'practice' | 'vision' | 'graph' | 'mock';
+export type MainView = 'dashboard' | 'tutor' | 'practice' | 'vision' | 'graph' | 'mock' | 'library';
 export type CoachMode = 'strict' | 'free';
 export type MotionTier = 'standard' | 'subtle' | 'off';
 export type MasteryLevel = 0 | 1 | 2 | 3 | 4 | 5;
@@ -721,6 +721,8 @@ export interface PracticeState {
 }
 
 export interface SrsCard {
+  recall_target?: string | null;
+  choice_retest?: Pick<T0Recommendation, 'qid' | 'closed_book_passes' | 'retest_at'> & { options: string };
   post_exam?: boolean;
   manual_evergreen?: boolean;
   evergreen?: boolean | 0 | 1;
@@ -766,6 +768,9 @@ export interface MistakeRadarResponse {
 }
 
 export interface GraphNodeData {
+  t0_red?: number;
+  review_red?: number;
+  fsrs_lapses?: number;
   evergreen?: boolean | 0 | 1;
   id: number;
   chapter: string;
@@ -1062,6 +1067,7 @@ export interface CheatsheetResponse extends PracticeState {
 
 export interface SnapshotRestoreResult {
   ok: boolean;
+  undo_snapshot_id?: string;
   course: string | null;
   media: number;
   remapped: boolean;
@@ -1221,6 +1227,7 @@ export interface ExamReadiness extends RetentionSummary {
   projected_at: string | null;
   state: 'no_exam' | 'post_exam' | 'today' | 'scheduled';
   personalized: boolean;
+  review_streak: number;
   by_tier: Partial<Record<MaterialTier | 'unclassified', RetentionSummary>>;
   metrics: {
     timed_reviews: number; mean_solve_ms: number | null;
@@ -1322,13 +1329,37 @@ export interface NodeDigest {
     messages: Array<{ role: string; content: string }>;
   };
 }
+export type MobileQuestion = DigestQuestion & {
+  closed_book_passes?: number;
+  retest_at?: string | null;
+};
+export type PocketTarget =
+  | { kind: 't0_attempt'; qid: number }
+  | { kind: 'review'; card_id: number }
+  | { kind: 'daily_review'; qid: number; concept_id?: never }
+  | { kind: 'daily_review'; concept_id: number; qid?: never };
 export interface MobileSnapshot {
   course: string;
+  scope_id?: string;
   mode?: 'open' | 'closed';
   generated_at: string;
-  t0_questions: DigestQuestion[];
-  red_cards: DigestQuestion[];
-  clozes: Array<({ card_id: number; qid?: never } | { qid: number; card_id?: never }) & { front: string; back: string; target?: string }>;
+  daily?: {
+    date: string;
+    timezone: string;
+    postponed_count: number;
+    items: (PocketTarget & {
+      tier: MaterialTier | null;
+      minutes: number;
+      first_step_only: boolean;
+      source: string;
+      question?: Pick<DigestQuestion, 'qid' | 'stem' | 'options' | 'answer' | 'analysis'> & { label: string };
+    })[];
+  };
+  t0_questions: MobileQuestion[];
+  red_cards: MobileQuestion[];
+  clozes: Array<({ card_id: number; qid?: never } | { qid: number; card_id?: never }) & {
+    front: string; back: string; target?: string; masked_stem?: string;
+  }>;
   nodes: NodeDigest[];
   cheatsheet: {
     print_layout: NonNullable<CheatsheetResponse['print_layout']>;
@@ -1341,8 +1372,8 @@ export interface MobileSnapshot {
     pitfalls: CheatsheetPitfall[];
   };
 }
-export type MobileEventInput = { course: string; occurred_at?: string } & AttemptFlags & (
-  | { kind: 'review'; card_id: number; mastery_level: 1 | 2 | 3 | 4; recall_score?: number }
+export type MobileEventInput = { course: string; scope_id?: string; occurred_at?: string } & AttemptFlags & (
+  | (Exclude<PocketTarget, { kind: 't0_attempt' }> & { mastery_level: 1 | 2 | 3 | 4; recall_score?: number })
   | { kind: 't0_attempt'; qid: number; correct: boolean }
 );
 export type MobileEvent = MobileEventInput & { event_id: string };

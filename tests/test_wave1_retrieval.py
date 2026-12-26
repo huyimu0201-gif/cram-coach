@@ -254,7 +254,13 @@ def test_auto_local_or_bound_api_hybrid_search_caches_and_isolates(
             monkeypatch.setenv("CRAM_COACH_EMBEDDING_PROVIDER", "openai")
             monkeypatch.setenv("CRAM_COACH_EMBEDDING_MODEL", "synthetic-embedding")
         assert query(offline=True)["results"] == [] and not seen
-        assert [p["id"] for p in query()["results"]] == [target]
+        approved = "" if transport == "local" else url
+        if transport != "local":
+            for destination in ("", "https://different.invalid/v1"):
+                assert query(embedding_destination=destination)["results"] == []
+                assert not seen
+        result = query(embedding_destination=approved)
+        assert [p["id"] for p in result["results"]] == [target]
         if transport == "local":
             assert [item[0] for item in seen] == ["/api/tags", "/api/embed"]
             assert all(key is None for _, key, _ in seen)

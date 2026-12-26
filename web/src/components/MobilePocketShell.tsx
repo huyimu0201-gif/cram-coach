@@ -1,33 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import {
-  BookOpen,
-  ChevronDown,
-  FileText,
-  Loader2,
-  Monitor,
-  Network,
-  RefreshCw,
-  ShieldAlert,
-  Smartphone,
-  Wifi,
-  WifiOff,
-  X,
-  Zap,
+  BookOpen, Check, CheckCircle2, ChevronDown, CloudOff, FileText,
+  Layers, LockKeyhole, MoreHorizontal, Network, RefreshCw, Undo2, X,
 } from 'lucide-react';
+import type { CourseInfo, Lang, MobileEventInput, ThemeName } from '@/lib/types';
+import {
+  networkFailure, pocketQueueInfo, readPocketProgress, recordPocketRating, restartPocketRound,
+  snapshotDay, undoPocketRating, watchPocket, type PocketDraft, type PocketProgress,
+} from '@/lib/offlinePwa';
+import { buildDeck, type PocketDeck } from './PocketCards';
+import { isLan, usePocketLibrary } from './PocketLibrary';
 import { PocketRecall } from './PocketRecall';
-import { ApiError } from '@/lib/api';
-import { EMPTY_ASSETS, getLensAsset, MASCOT_ASSETS } from '@/lib/assets';
-import { listOfflineCourses, pendingEvents, storageStatus } from '@/lib/offlinePwa';
-import { useStore, useWorkspace } from '@/lib/workspaceStore';
-import type { CourseInfo, Lang, MobileEventInput } from '@/lib/types';
-import { cn } from '@/lib/utils';
-import { playSound } from '@/lib/prismSound';
-import { StreamMarkdown } from '@/components/ui/StreamMarkdown';
-import { EmptyIllustration, OpticalBadge } from '@/components/ui/OpticalBadge';
-import { toast } from '@/components/ui/sonner';
+import { PocketDevice, PocketNotes, PocketPairing } from './PocketTools';
+import '../styles/pocket.css';
 
-type PocketTab = 't0' | 'cloze' | 'nodes' | 'kit';
+type Tab = 't0' | 'cloze' | 'nodes' | 'kit';
+const tabs = [
+  { id: 't0', zh: '快刷', en: 'Review', icon: Layers },
+  { id: 'cloze', zh: '挖空', en: 'Cloze', icon: BookOpen },
+  { id: 'nodes', zh: '精华', en: 'Digest', icon: Network },
+  { id: 'kit', zh: '急救表', en: 'Exam kit', icon: FileText },
+] as const;
 
 export interface MobilePocketShellProps {
   courses: CourseInfo[];
@@ -35,493 +28,249 @@ export interface MobilePocketShellProps {
   onSelectCourse: (name: string) => void;
   onExitPocketMode: () => void;
   lang: Lang;
+  theme?: ThemeName;
+  onTheme?: (theme: ThemeName) => void;
+  onToggleLang?: () => void;
 }
 
-/**
- * Zero-AI Mobile / Tablet Pocket Review Mode (< 768px).
- * Reads compact offline snapshots from IndexedDB and appends idempotent review/t0 events.
- */
 export function MobilePocketShell({
-  courses,
-  course,
-  onSelectCourse,
-  onExitPocketMode,
-  lang,
+  course, onSelectCourse, onExitPocketMode, lang, theme, onTheme, onToggleLang,
 }: MobilePocketShellProps) {
-  const { study } = useWorkspace();
-  const snapshot = useStore(study.snapshot);
-  const [tab, setTab] = useState<PocketTab>('t0');
-  const [loading, setLoading] = useState(false);
+  const zh = lang === 'zh';
+  const { status, directory, snapshot, online, refresh, sync, pairingComplete } = usePocketLibrary(course, onSelectCourse);
+  const [tab, setTab] = useState<Tab>('t0');
+  const [filter, setFilter] = useState<Exclude<PocketDeck, 'cloze'>>('today');
+  const [device, setDevice] = useState(false);
+  const [shellReady, setShellReady] = useState(false);
+  const [notice, setNotice] = useState('');
   const [syncing, setSyncing] = useState(false);
-  const [needsPair, setNeedsPair] = useState(false);
-  const [pinInput, setPinInput] = useState('');
-  const [pairing, setPairing] = useState(false);
-  const [online, setOnline] = useState(() => (typeof navigator !== 'undefined' ? navigator.onLine : true));
-  const [pendingCount, setPendingCount] = useState(0);
-  const [cachedCourses, setCachedCourses] = useState<string[]>([]);
-  const [dismissIosTip, setDismissIosTip] = useState(false);
-  const [pocketNotice, setPocketNotice] = useState<string | null>(null);
-  const dockRef = useRef<HTMLElement>(null);
-  const noticeTimerRef = useRef<number | null>(null);
+  const [pinned, setPinned] = useState<string | null>(null);
+  const [queue, setQueue] = useState<Awaited<ReturnType<typeof pocketQueueInfo>>>({ count: 0, held: 0, paused: 0, undo: null });
+  const [progress, setProgress] = useState<PocketProgress | null>(null);
+  const generation = useRef(0);
+  const scroll = useRef<HTMLDivElement>(null);
+  const date = snapshot ? snapshotDay(snapshot) : '';
+  const cachedDay = date && date !== new Date().toLocaleDateString('sv-SE');
+  const deck = tab === 'cloze' ? 'cloze' : filter;
+  const cards = useMemo(() => snapshot ? buildDeck(snapshot, deck, lang) : [], [snapshot, deck, lang]);
+  const state = progress?.course === course && progress.date === date
+    && progress.scope_id === snapshot?.scope_id ? progress : null;
+  const completed = state ? cards.filter(card => state.completed[card.key]).length : 0;
+  const current = state && (cards.find(card => card.key === pinned)
+    ?? cards.find(card => state.drafts[card.key]) ?? cards.find(card => !state.completed[card.key]));
 
-  const showNotice = useCallback((msg: string) => {
-    setPocketNotice(msg);
-    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
-    noticeTimerRef.current = window.setTimeout(() => setPocketNotice(null), 2600);
-  }, []);
-
-  useEffect(() => () => {
-    if (noticeTimerRef.current) window.clearTimeout(noticeTimerRef.current);
+  useEffect(() => {
+    let live = true;
+    document.documentElement.dataset.pocketMode = '1';
+    if (window.isSecureContext && navigator.serviceWorker) {
+      void navigator.serviceWorker.ready.then(() => { if (live) setShellReady(true); }).catch(() => {});
+    }
+    return () => {
+      live = false;
+      delete document.documentElement.dataset.pocketMode;
+    };
   }, []);
 
   useEffect(() => {
-    const root = document.documentElement;
-    root.dataset.pocketMode = '1';
-    const syncDockHeight = () => {
-      const h = dockRef.current?.getBoundingClientRect().height;
-      if (typeof h === 'number' && h > 0) {
-        root.style.setProperty('--cc-pocket-dock-h', `${Math.ceil(h + 12)}px`);
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(''), 3500);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
+
+  const loadState = useCallback(async () => {
+    const id = ++generation.current;
+    const [info, local] = await Promise.all([
+      pocketQueueInfo(course, date),
+      date ? readPocketProgress(course, date) : Promise.resolve(null),
+    ]);
+    if (id !== generation.current) return;
+    setQueue(info);
+    setProgress(local);
+  }, [course, date]);
+
+  const report = useCallback(() => {
+    setNotice(zh ? '本机记录已变化或空间不足，请同步后重试。' : 'Local data changed or storage is full. Refresh and retry.');
+    void loadState().catch(() => {});
+  }, [lang, loadState]);
+
+  useEffect(() => {
+    if (!snapshot) setProgress(null);
+    void loadState().catch(report);
+    return watchPocket(() => { void loadState().catch(report); });
+  }, [loadState, report, snapshot]);
+
+  useEffect(() => { setPinned(null); }, [course, date, tab, filter]);
+  useEffect(() => { scroll.current?.scrollTo(0, 0); }, [course, device, tab, filter, current?.key]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setDevice(false);
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z'
+        && !event.shiftKey && !device && queue.undo
+        && !(event.target as Element)?.closest?.('input, textarea, [contenteditable]')) {
+        event.preventDefault();
+        void undo();
       }
     };
-    syncDockHeight();
-    let ro: ResizeObserver | undefined;
-    if (typeof ResizeObserver !== 'undefined' && dockRef.current) {
-      ro = new ResizeObserver(syncDockHeight);
-      ro.observe(dockRef.current);
-    }
-    return () => {
-      ro?.disconnect();
-      delete root.dataset.pocketMode;
-      root.style.removeProperty('--cc-pocket-dock-h');
-    };
-  }, []);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
 
-  // Interactive per-tab state
-  const [onlyRed, setOnlyRed] = useState(false);
-  const [openNodeId, setOpenNodeId] = useState<number | null>(null);
+  async function rate(event: MobileEventInput, missed?: PocketDraft) {
+    if (!current) return;
+    if (missed) setPinned(current.key);
+    await recordPocketRating({ ...event, scope_id: snapshot?.scope_id }, current.key, date, missed);
+    await loadState();
+    if (!missed) setPinned(null);
+  }
 
-  const storageInfo = useMemo(() => storageStatus(), []);
-
-  useEffect(() => {
-    const onOnline = () => setOnline(true);
-    const onOffline = () => setOnline(false);
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
-    return () => {
-      window.removeEventListener('online', onOnline);
-      window.removeEventListener('offline', onOffline);
-    };
-  }, []);
-
-  const refreshQueueMeta = useCallback(async () => {
+  async function undo() {
+    if (!queue.undo) return;
+    const { id, key } = queue.undo;
     try {
-      const [evts, cached] = await Promise.all([pendingEvents(), listOfflineCourses()]);
-      setPendingCount(evts.length);
-      setCachedCourses(cached);
-    } catch {
-      // IndexedDB can be unavailable in restricted contexts
-    }
-  }, []);
-
-  const loadSnapshot = useCallback(async (target: string) => {
-    if (!target) return;
-    setLoading(true);
-    setNeedsPair(false);
-    try {
-      await study.refreshSnapshot(target);
-      await refreshQueueMeta();
-    } catch (err) {
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        setNeedsPair(true);
-      } else {
-        const local = await study.restoreSnapshot(target).catch(() => null);
-        if (!local) {
-          toast.error(err instanceof Error ? err.message : String(err));
+      if (await undoPocketRating(id)) {
+        await loadState();
+        if (!cards.some(card => card.key === key)) {
+          if (key.startsWith('cloze:')) setTab('cloze');
+          else {
+            setTab('t0');
+            setFilter(snapshot?.t0_questions.some(q => 'q:' + q.qid === key) ? 't0' : 'today');
+          }
         }
+        setPinned(key);
+        setNotice(zh ? '评分已撤销，已揭晓的答案仍会保留。' : 'Rating undone. Your checked answer stays locked.');
+      } else {
+        setNotice(zh ? '已发给电脑，无法撤销。' : 'Already sent. Undo is unavailable.');
       }
-    } finally {
-      setLoading(false);
-    }
-  }, [study, refreshQueueMeta]);
+    } catch { report(); }
+  }
 
-  useEffect(() => {
-    void loadSnapshot(course);
-  }, [course, loadSnapshot]);
-
-  const handleSync = async () => {
+  async function handleSync() {
     if (syncing) return;
     setSyncing(true);
     try {
-      const res = await study.syncEvents();
-      await refreshQueueMeta();
-      await loadSnapshot(course);
-      playSound('crystal');
-      const total = res.accepted.length + res.duplicates.length;
-      const msg = total > 0
-        ? lang === 'zh' ? `已同步 ${res.accepted.length} 条记录（去重 ${res.duplicates.length}）` : `Synced ${res.accepted.length} event(s)`
-        : lang === 'zh' ? '当前已是最新状态' : 'Already up to date';
-      showNotice(msg);
-      toast.success(msg);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      const result = await sync();
+      const count = result.accepted.length + result.duplicates.length;
+      const { count: remaining, held } = await pocketQueueInfo(course, date);
+      setNotice(held > queue.held ? (zh ? '部分评分已暂存，请在设备设置中查看。' : 'Some ratings set aside. See device settings.')
+        : remaining ? (zh ? '仍有 ' + remaining + ' 条待同步，请检查课程状态。' : remaining + ' pending. Check course access.')
+          : count ? (zh ? '已同步 ' + count + ' 条评分' : count + ' ratings synced')
+            : (zh ? '暂无待同步评分' : 'No ratings awaiting sync'));
+    } catch (error) {
+      setNotice(networkFailure(error) ? (zh ? '暂时连不上电脑，评分已保存在本机。' : 'Computer unreachable. Ratings saved locally.')
+        : (zh ? '同步未完成，未确认记录仍保留在本机。' : 'Sync incomplete. Unconfirmed ratings remain here.'));
     } finally {
       setSyncing(false);
     }
-  };
+  }
 
-  const handlePair = async () => {
-    if (pinInput.trim().length !== 6) {
-      toast.warning(lang === 'zh' ? '请输入 6 位配对 PIN 码' : 'Enter 6-digit PIN');
-      return;
-    }
-    setPairing(true);
-    try {
-      await study.pairLan(pinInput.trim());
-      setNeedsPair(false);
-      setPinInput('');
-      playSound('crystal');
-      toast.success(lang === 'zh' ? '配对成功，正在拉取离线复习包...' : 'Paired!');
-      await loadSnapshot(course);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setPairing(false);
-    }
-  };
-
-  const closed = (snapshot?.mode ?? courses.find(c => c.name === course)?.mode) === 'closed';
-  const recordAttempt = async (event: MobileEventInput) => {
-    try {
-      await study.appendEvent(event);
-      setPendingCount(c => c + 1);
-      const correct = event.kind === 't0_attempt' ? event.correct : event.mastery_level >= 4;
-      playSound(correct && event.closed_book ? 'checkPass' : 'checkMiss');
-      const msg = online
-        ? lang === 'zh' ? '已记录，点右上「同步」立即回流' : 'Logged — tap Sync'
-        : lang === 'zh' ? '已离线暂存，联网后自动同步' : 'Saved offline';
-      showNotice(msg);
-      toast.success(msg);
-      return true;
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-      return false;
-    }
-  };
-
-  const courseOptions = useMemo(() => {
-    const names = new Set<string>([...courses.map((c) => c.name), ...cachedCourses]);
-    if (course) names.add(course);
-    return Array.from(names);
-  }, [courses, cachedCourses, course]);
-
-  const activeT0List = useMemo(() => {
-    if (!snapshot) return [];
-    return onlyRed ? snapshot.red_cards : snapshot.t0_questions;
-  }, [snapshot, onlyRed]);
-
-  const dockNode = (
-    <nav
-      ref={dockRef}
-      data-testid="mobile-pocket-dock"
-      aria-label={lang === 'zh' ? '口袋复习导航' : 'Pocket Navigation'}
-      className="glass-dock no-print fixed inset-x-3 bottom-[calc(0.75rem+env(safe-area-inset-bottom,0px))] z-[70] grid grid-cols-4 gap-1 rounded-2xl p-1.5"
-    >
-      {(
-        [
-          { id: 't0' as PocketTab, zh: '今日 T0', en: 'T0', icon: BookOpen },
-          { id: 'cloze' as PocketTab, zh: '挖空速背', en: 'Cloze', icon: Zap },
-          { id: 'nodes' as PocketTab, zh: '图谱精华', en: 'Digest', icon: Network },
-          { id: 'kit' as PocketTab, zh: '急救表', en: 'Kit', icon: FileText },
-        ] as const
-      ).map(({ id, zh, en, icon: Icon }) => {
-        const active = tab === id;
-        return (
-          <button
-            key={id}
-            type="button"
-            data-testid={`pocket-tab-${id}`}
-            onClick={() => {
-              playSound('pebble');
-              setTab(id);
-            }}
-            className={cn(
-              'flex flex-col items-center justify-center gap-0.5 rounded-xl py-2 text-[10.5px] font-semibold transition-colors cursor-pointer',
-              active
-                ? 'bg-[var(--solid)] text-[var(--solid-ink)] shadow-xs'
-                : 'text-[var(--mute)] hover:text-[var(--ink)]',
-            )}
-          >
-            <Icon className="size-4" />
-            <span>{lang === 'zh' ? zh : en}</span>
-          </button>
-        );
-      })}
-    </nav>
-  );
-
+  const canReview = status === 'ready' && snapshot;
+  const empty = {
+    loading: zh ? '正在打开复习包…' : 'Opening your study pack…',
+    offline: zh ? '没有可用的离线复习包。请连接电脑后同步。' : 'No offline pack saved. Reconnect to your computer and sync.',
+    locked: zh ? '电脑正在进行闭卷考试，交卷后才能继续复习。' : 'A closed-book exam is in progress. Submit it on your computer to continue.',
+    empty: zh ? '没有可刷的课程，请在电脑导入或恢复课程。' : 'Import or reactivate a course on your computer first.',
+    error: zh ? '无法打开复习包，请检查电脑服务和浏览器存储空间。' : 'Unable to open the pack. Check your computer and available storage.',
+    pair: '', ready: '',
+  }[status];
+  const syncText = online ? (zh ? '同步' : 'Sync') : (zh ? '离线' : 'Offline');
   return (
-    <div data-testid="mobile-pocket-shell" className="min-h-screen px-3 pb-[calc(6.5rem+env(safe-area-inset-bottom,0px))] pt-4 space-y-3.5">
-      {/* Compact Pocket Header + Offline Sync Bar */}
-      <header className="surface-card rounded-2xl px-3 py-2 flex items-center justify-between gap-2">
-        <div className="flex items-center gap-1.5 min-w-0">
-          <Smartphone className="size-4 text-[var(--accent)] shrink-0" />
-          <select
-            aria-label={lang === 'zh' ? '选择口袋课程' : 'Select course'}
-            value={course}
-            onChange={(e) => onSelectCourse(e.target.value)}
-            className="min-h-[44px] py-2 bg-transparent text-sm font-bold text-[var(--ink)] truncate max-w-[126px] focus:outline-none"
-          >
-            {courseOptions.map((n) => (
-              <option key={n} value={n} className="bg-[var(--card)] text-[var(--ink)]">
-                {n}
-              </option>
-            ))}
-          </select>
-          <span
-            className={cn(
-              'inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold shrink-0',
-              online ? 'bg-[var(--good-tint)] text-[var(--good)]' : 'bg-[var(--warn-tint)] text-[var(--warn)]',
-            )}
-          >
-            {online ? <Wifi className="size-2.5" /> : <WifiOff className="size-2.5" />}
-            <span>{online ? (lang === 'zh' ? '在线' : 'Online') : lang === 'zh' ? '离线' : 'Offline'}</span>
-          </span>
+    <main className="pocket-shell" data-testid="mobile-pocket-shell">
+      <header className="pocket-head">
+        <img src="/assets/app-icon-192.png" width={36} height={36} alt="" />
+        <div className="pocket-brand">
+          <span>NaiWa Coach</span>
+          {directory.length ? <label className="pocket-course">
+            <select aria-label={zh ? '选择口袋课程' : 'Select course'} data-testid="pocket-course"
+              value={course} onChange={event => { setFilter('today'); setTab('t0'); onSelectCourse(event.target.value); }}>
+              {directory.map(row => <option key={row.name} value={row.name}>
+                {row.name}{row.locked ? (zh ? ' · 考试锁定' : ' · Locked') : ''}
+              </option>)}
+            </select>
+            <ChevronDown size={16} />
+          </label> : <strong>{zh ? '口袋复习' : 'Pocket review'}</strong>}
         </div>
-
-        <div className="flex items-center gap-1.5 shrink-0">
-          <button
-            type="button"
-            disabled={syncing}
-            onClick={() => void handleSync()}
-            className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center gap-1 rounded-xl bg-[var(--tint)] px-3 py-2 text-[11px] font-semibold text-[var(--accent)] cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={cn('size-3.5', syncing && 'animate-spin')} />
-            <span>{pendingCount > 0 ? `${lang === 'zh' ? '同步' : 'Sync'} (${pendingCount})` : lang === 'zh' ? '同步' : 'Sync'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={onExitPocketMode}
-            title={lang === 'zh' ? '切换桌面完整版' : 'Desktop view'}
-            aria-label={lang === 'zh' ? '切换桌面完整版' : 'Desktop view'}
-            className="inline-flex size-11 items-center justify-center rounded-xl border border-[var(--line)] text-[var(--mute)] hover:text-[var(--ink)] cursor-pointer"
-          >
-            <Monitor className="size-4" />
-          </button>
-        </div>
+        {status !== 'pair' && <button type="button" className="pocket-sync" data-testid="pocket-sync"
+          data-online={online} disabled={syncing} onClick={() => void handleSync()}
+          aria-label={zh ? '立即同步，待同步 ' + queue.count + ' 条' : 'Sync now, ' + queue.count + ' pending'}>
+          {online ? <RefreshCw size={16} className={syncing ? 'animate-spin' : ''} /> : <CloudOff size={17} />}
+          {syncText}{queue.count > 0 && <strong data-testid="pocket-pending">{queue.count}</strong>}
+        </button>}
+        <button type="button" className="pocket-more" data-testid="pocket-device" aria-expanded={device}
+          data-held={queue.held > 0 && !device}
+          aria-label={device ? (zh ? '关闭设备设置' : 'Close device settings') : (zh ? '设备与同步' : 'Device and sync')
+            + (queue.held ? (zh ? '，暂存评分 ' + queue.held + ' 条' : ', ' + queue.held + ' ratings set aside') : '')}
+          onClick={() => setDevice(open => !open)}>
+          {device ? <X size={20} /> : <MoreHorizontal size={21} />}
+        </button>
       </header>
-
-      {pocketNotice ? (
-        <div
-          role="status"
-          data-testid="pocket-sync-notice"
-          className="rounded-xl border border-[var(--good)]/35 bg-[var(--good-tint)]/55 px-3 py-1.5 text-center text-[11px] font-semibold text-[var(--good)]"
-        >
-          {pocketNotice}
-        </div>
-      ) : null}
-
-      {/* iOS 7-day non-standalone eviction soft notice */}
-      {storageInfo.sevenDayRisk && !dismissIosTip ? (
-        <div
-          data-testid="ios-pwa-risk-banner"
-          className="rounded-2xl border border-[var(--warn)]/40 bg-[var(--warn-tint)]/45 px-3.5 py-2.5 flex items-start gap-2.5 text-xs"
-        >
-          <img
-            src={MASCOT_ASSETS.alert}
-            alt=""
-            width={28}
-            height={28}
-            loading="lazy"
-            decoding="async"
-            className="size-7 shrink-0 rounded-lg object-contain"
-          />
-          <p className="flex-1 text-[11px] text-[var(--ink)] leading-relaxed">
-            {lang === 'zh'
-              ? '检测到 iOS 浏览器访问：连续 7 天未打开可能会清理本地缓存。建议点击「分享 → 添加到主屏幕」获得更稳离线体验。'
-              : 'Tip: On iOS, tap Share → Add to Home Screen to keep offline snapshots safer.'}
-          </p>
-          <button
-            type="button"
-            onClick={() => setDismissIosTip(true)}
-            aria-label={lang === 'zh' ? '关闭提示' : 'Dismiss'}
-            className="inline-flex size-11 shrink-0 -mr-2 -my-2 items-center justify-center rounded-xl text-[var(--mute)] hover:text-[var(--ink)] cursor-pointer"
-          >
-            <X className="size-4" />
-          </button>
-        </div>
-      ) : null}
-
-      {/* LAN Pairing PIN Gate */}
-      {needsPair ? (
-        <section className="surface-card rounded-2xl p-5 space-y-4 text-center">
-          <h2 className="text-base font-bold text-[var(--ink)]">
-            {lang === 'zh' ? '输入电脑端 6 位配对 PIN' : 'Enter 6-Digit Pairing PIN'}
-          </h2>
-          <input
-            type="text"
-            inputMode="numeric"
-            maxLength={6}
-            value={pinInput}
-            onChange={(e) => setPinInput(e.target.value.replace(/\D/g, '').slice(0, 6))}
-            placeholder="000000"
-            className="mx-auto block w-48 rounded-2xl border border-[var(--line-strong)] bg-[var(--paper)] py-3 text-center font-mono text-2xl font-bold tracking-[0.3em] text-[var(--ink)]"
-          />
-          <button
-            type="button"
-            disabled={pairing || pinInput.length !== 6}
-            onClick={() => void handlePair()}
-            className="w-full rounded-2xl bg-[var(--solid)] py-3 text-sm font-semibold text-[var(--solid-ink)] cursor-pointer disabled:opacity-50"
-          >
-            {pairing ? <Loader2 className="inline size-4 animate-spin mr-1.5" /> : null}
-            <span>{lang === 'zh' ? '配对并下载离线复习包' : 'Pair & Download Snapshot'}</span>
-          </button>
-        </section>
-      ) : loading && !snapshot ? (
-        <div className="flex items-center justify-center py-20 text-xs text-[var(--mute)]">
-          <Loader2 className="size-5 animate-spin mr-2" />
-          <span>{lang === 'zh' ? '载入口袋复习包...' : 'Loading snapshot...'}</span>
-        </div>
-      ) : !snapshot ? (
-        <div className="surface-card rounded-2xl p-6 flex flex-col items-center gap-3 text-center text-xs text-[var(--mute)]">
-          <EmptyIllustration src={EMPTY_ASSETS.desk} size="sm" />
-          <p>{lang === 'zh' ? '暂未拉取离线快照，请点击右上「同步」获取本课复习包。' : 'Tap Sync to fetch this course snapshot.'}</p>
-        </div>
-      ) : tab === 't0' ? (
-        <div className="space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-bold text-[var(--ink)]">
-              {lang === 'zh' ? `今日 T0 原题 (${activeT0List.length})` : `T0 Questions (${activeT0List.length})`}
-            </span>
-            <button
-              type="button"
-              onClick={() => setOnlyRed((v) => !v)}
-              className={cn(
-                'inline-flex min-h-[44px] items-center rounded-full border px-3.5 text-[11px] font-semibold cursor-pointer',
-                onlyRed ? 'cc-badge-danger border-transparent' : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)]',
-              )}
-            >
-              {lang === 'zh' ? `仅看红牌 (${snapshot.red_cards.length})` : `Red (${snapshot.red_cards.length})`}
-            </button>
-          </div>
-          {activeT0List.length === 0 ? (
-            <div className="surface-card rounded-2xl p-6 flex flex-col items-center gap-3 text-center text-xs text-[var(--mute)]">
-              <EmptyIllustration src={EMPTY_ASSETS.redcardClear} size="sm" />
-              <span>{onlyRed ? (lang === 'zh' ? '红牌已清零！' : 'No red cards!') : lang === 'zh' ? '暂无 T0 原题' : 'No T0 questions'}</span>
-            </div>
-          ) : (
-            activeT0List.map((q) => {
-              const objective = /^[A-H]$|^[+-]?\d+(?:\.\d+)?$|[=＝]/.test(q.answer.trim());
-              return (
-                <article key={q.qid} className="surface-card rounded-2xl p-4 space-y-3">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="cc-tier-t0 rounded-full px-2 py-0.5 font-mono font-semibold">T0 · Q#{q.qid}</span>
-                    {q.red_card ? (
-                      <span className="cc-badge-danger inline-flex items-center gap-0.5 rounded-full px-2 py-0.5 text-[10px] font-semibold">
-                        <ShieldAlert className="size-3" />
-                        <span>{lang === 'zh' ? '红牌' : 'Red'}</span>
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="text-sm leading-relaxed text-[var(--ink)]">
-                    <StreamMarkdown content={q.stem} lang={lang} />
-                    {q.options ? <div className="mt-2 text-xs text-[var(--mute)] whitespace-pre-wrap">{q.options}</div> : null}
-                  </div>
-                  <PocketRecall key={snapshot.generated_at} course={snapshot.course} lang={lang}
-                    closed={closed} target={objective ? q.answer : undefined} qid={q.qid} record={recordAttempt}>
-                    <div className="rounded-xl border border-[var(--good)]/35 bg-[var(--good-tint)]/40 p-3 text-xs space-y-1">
-                      <div className="font-bold text-[var(--good)]">{q.answer || '—'}</div>
-                      {q.analysis ? <div className="text-[var(--ink)] leading-relaxed">{q.analysis}</div> : null}
-                    </div>
-                  </PocketRecall>
-                </article>
-              );
-            })
+      {notice && <div data-testid="pocket-sync-notice" className="pocket-notice" role="status">{notice}</div>}
+      <div className="pocket-scroll" ref={scroll}>
+        {device ? (
+          <PocketDevice {...{ lang, theme, onTheme, onToggleLang, snapshot }} onExit={onExitPocketMode}
+            ready={shellReady} pending={queue.count} held={queue.held} paused={queue.paused} />
+        ) : status === 'pair' ? (
+          <PocketPairing lang={lang} onPaired={pairingComplete} />
+        ) : !canReview || !snapshot ? (
+          <section className="pocket-empty" role="status">
+            {status === 'locked' && <LockKeyhole size={26} />}
+            <p>{empty}</p>
+            {status !== 'loading' && <button type="button" className="pocket-secondary" onClick={refresh}>{zh ? '重新连接' : 'Reconnect'}</button>}
+            {!isLan && status !== 'loading' && <button type="button" className="pocket-primary" onClick={onExitPocketMode}>
+              {zh ? '打开桌面完整版' : 'Open desktop workspace'}
+            </button>}
+          </section>
+        ) : tab === 'nodes' || tab === 'kit' ? (
+          <PocketNotes snapshot={snapshot} lang={lang} kit={tab === 'kit'} />
+        ) : <>
+          {tab === 't0' && <div className="pocket-filter" role="group" aria-label={zh ? '复习范围' : 'Review queue'}>
+            {([
+              ['today', cachedDay ? (zh ? '缓存 ' : 'Saved ') + date.slice(5) : zh ? '今日任务' : 'Today'],
+              ['t0', zh ? 'T0 原题' : 'All T0'],
+              ['red', (zh ? '红牌 ' : 'Red ') + snapshot.red_cards.length],
+            ] as const).map(([id, title]) =>
+              <button type="button" key={id} onClick={() => setFilter(id)} data-testid={'pocket-filter-' + id}
+                aria-pressed={filter === id}>{title}</button>)}
+          </div>}
+          {state && <div className="pocket-progress">
+            <span aria-live="polite" data-testid="pocket-progress">{completed} / {cards.length}</span>
+            <progress aria-label={zh ? '本轮完成' : 'Completed'} max={Math.max(1, cards.length)} value={completed} />
+            {queue.undo ? <button type="button" className="pocket-undo" data-testid="pocket-undo" onClick={() => void undo()}>
+              <Undo2 size={16} />{zh ? '撤销' : 'Undo'}
+            </button> : <span className="pocket-saved" data-testid="pocket-saved">
+              {shellReady ? <><Check size={15} />{zh ? '离线可用' : 'Offline ready'}</> :
+                !window.isSecureContext ? (zh ? '仅限本页' : 'Online only') : (zh ? '本机已存' : 'Saved')}
+            </span>}
+          </div>}
+          {current && state ? (
+            <PocketRecall key={JSON.stringify([course, snapshot.scope_id, date, current.key])} course={course} scope={snapshot.scope_id}
+              date={date} lang={lang} card={current}
+              closed={snapshot.mode === 'closed'} initial={state.drafts[current.key]} recorded={Boolean(state.completed[current.key])}
+              onAdvance={() => setPinned(null)} onRate={rate} onError={report} />
+          ) : state && (
+            <section className="pocket-empty" data-testid="pocket-finish">
+              {cards.length || deck === 'red' ? <CheckCircle2 size={38} /> : <Layers size={34} />}
+              <h2>{cards.length ? (zh ? '这一轮完成了' : 'Round complete') :
+                deck === 'red' ? (zh ? '当前没有红牌' : 'No red cards') : (zh ? '暂无可刷题目' : 'No tasks here')}</h2>
+              <p>{queue.count ? (zh ? queue.count + ' 条评分等候同步' : queue.count + ' ratings awaiting sync')
+                : deck === 'today' && snapshot.daily?.postponed_count ?
+                  (zh ? '另有 ' + snapshot.daily.postponed_count + ' 项已按计划顺延。' : snapshot.daily.postponed_count + ' tasks scheduled later.')
+                  : zh ? '可以稍作休息，也可以换个复习范围。' : 'Take a break or try another deck.'}</p>
+              {!!cards.length && <button type="button" className="pocket-secondary" data-testid="pocket-restart"
+                onClick={() => void restartPocketRound(course, date, cards.map(card => card.key)).catch(report)}>
+                {zh ? '再来一轮' : 'Repeat round'}
+              </button>}
+            </section>
           )}
-        </div>
-      ) : tab === 'cloze' ? (
-        <div className="space-y-3">
-          {snapshot.clozes.length === 0 ? (
-            <div className="surface-card rounded-2xl p-6 text-center text-xs text-[var(--mute)]">
-              {lang === 'zh' ? '暂无挖空卡片' : 'No cloze cards'}
-            </div>
-          ) : (
-            snapshot.clozes.map((c, idx) => {
-              return (
-                <article key={idx} className="surface-card rounded-2xl p-4 space-y-3">
-                  <div className="text-sm font-medium text-[var(--ink)] whitespace-pre-wrap leading-relaxed">
-                    {c.front}
-                  </div>
-                  <PocketRecall key={snapshot.generated_at} course={snapshot.course} lang={lang}
-                    closed={closed} target={c.target} qid={c.qid} cardId={c.card_id} record={recordAttempt}>
-                    <div className="rounded-xl border border-[var(--good)]/35 bg-[var(--good-tint)]/45 p-3 text-xs text-[var(--ink)] whitespace-pre-wrap">
-                      {c.back}
-                    </div>
-                  </PocketRecall>
-                </article>
-              );
-            })
-          )}
-        </div>
-      ) : tab === 'nodes' ? (
-        <div className="space-y-2.5">
-          {snapshot.nodes.map((node) => {
-            const open = openNodeId === node.concept_id;
-            return (
-              <article key={node.concept_id} className="surface-card rounded-2xl overflow-hidden">
-                <button
-                  type="button"
-                  onClick={() => setOpenNodeId(open ? null : node.concept_id)}
-                  className="flex w-full items-center justify-between gap-2 p-4 text-left cursor-pointer"
-                >
-                  <div className="min-w-0">
-                    <div className="truncate text-sm font-bold text-[var(--ink)]">{node.title}</div>
-                    <div className="mt-0.5 truncate text-[11px] text-[var(--mute)]">{node.core}</div>
-                  </div>
-                  <ChevronDown className={cn('size-4 shrink-0 text-[var(--mute)] transition-transform', open && 'rotate-180')} />
-                </button>
-                {open ? (
-                  <div className="border-t border-[var(--line)] px-4 py-3 space-y-2.5 text-xs">
-                    {node.summary.length > 0 ? (
-                      <ol className="list-decimal pl-4 space-y-1 text-[var(--ink)]">
-                        {node.summary.map((s, i) => <li key={i}>{s}</li>)}
-                      </ol>
-                    ) : null}
-                    {node.note ? (
-                      <div className="rounded-xl bg-[var(--paper)] p-2.5 whitespace-pre-wrap text-[var(--ink)]">{node.note}</div>
-                    ) : null}
-                    {node.lenses.map((l) => (
-                      <div key={l.lens_id} className="flex items-start gap-2 rounded-xl bg-[var(--paper)] p-2.5">
-                        <OpticalBadge src={getLensAsset(l.lens_id)} assetId={l.lens_id} size="sm" />
-                        <span className="text-[11px] text-[var(--ink)] leading-relaxed">{l.summary}</span>
-                      </div>
-                    ))}
-                  </div>
-                ) : null}
-              </article>
-            );
-          })}
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {snapshot.cheatsheet.formulas.map((f, idx) => (
-            <article key={idx} className="surface-card rounded-2xl p-3.5 space-y-1.5 text-xs">
-              <div className="flex items-center justify-between gap-2 text-[10px] text-[var(--mute)]">
-                <span className="font-bold text-[var(--ink)]">{f.title}</span>
-                <span className="font-mono">{f.cite}</span>
-              </div>
-              <StreamMarkdown content={f.formula} lang={lang} className="text-xs" />
-            </article>
-          ))}
-          {snapshot.cheatsheet.pitfalls.map((p, idx) => (
-            <article key={`pf-${idx}`} className="rounded-2xl border border-[var(--danger)]/35 bg-[var(--danger-tint)]/30 p-3.5 space-y-1 text-xs">
-              <div className="font-bold text-[var(--danger)]">{p.stem}</div>
-              <div className="text-[var(--ink)]">{p.tip}</div>
-            </article>
-          ))}
-        </div>
-      )}
-
-      {typeof document !== 'undefined' ? createPortal(dockNode, document.body) : dockNode}
-    </div>
+        </>}
+      </div>
+      {canReview && !device && <nav data-testid="mobile-pocket-dock" className="pocket-dock"
+        aria-label={zh ? '口袋复习导航' : 'Pocket navigation'}>
+        {tabs.map(({ id, icon: Icon, ...label }) => <button type="button" key={id}
+          data-testid={'pocket-tab-' + id} aria-current={id === tab ? 'page' : undefined} onClick={() => setTab(id)}>
+          <Icon size={20} strokeWidth={tab === id ? 2.3 : 1.75} /><span>{label[lang]}</span>
+        </button>)}
+      </nav>}
+    </main>
   );
 }

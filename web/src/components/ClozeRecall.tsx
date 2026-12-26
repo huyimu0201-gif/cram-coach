@@ -1,16 +1,19 @@
 import { useState } from 'react';
+import { ArrowRight, Eye } from 'lucide-react';
 import { scoreCloze, type ClozeItem } from '@/lib/clozeEngine';
 import { playSound } from '@/lib/prismSound';
 import type { Lang, ReviewInput } from '@/lib/types';
-import { cn, getLocalTimezone } from '@/lib/utils';
+import { getLocalTimezone } from '@/lib/utils';
+import { submitKey } from '@/lib/studyFlow';
 import { ConfidencePicker, useRecallClock } from './RecallControls';
 import { StreamMarkdown } from './ui/StreamMarkdown';
 
 /** A fresh instance per attempt prevents a revealed answer leaking into a retest. */
-export function ClozeRecall({ item, lang, busy, onSkip, onReview }: {
+export function ClozeRecall({ item, lang, busy, onSkip, onReview, closedBook = true }: {
   item: ClozeItem;
   lang: Lang;
   busy: boolean;
+  closedBook?: boolean;
   onSkip: () => void;
   onReview: (input: ReviewInput) => void;
 }) {
@@ -22,6 +25,7 @@ export function ClozeRecall({ item, lang, busy, onSkip, onReview }: {
   const clock = useRecallClock(!checked && !peeked && !busy);
   const zh = lang === 'zh';
   const attempted = responses.some(x => x?.trim());
+  const assisted = peeked || !closedBook;
 
   function reveal(indices: number[]) {
     setRevealed(indices);
@@ -29,38 +33,62 @@ export function ClozeRecall({ item, lang, busy, onSkip, onReview }: {
     playSound('flip');
   }
 
+  function check() {
+    if (busy || !attempted || checked) return;
+    const result = scoreCloze(item, responses);
+    setChecked(result);
+    playSound(result.perfect && !assisted ? 'checkPass' : 'pebble');
+  }
+
   return (
-    <div className="rounded-2xl border border-[var(--line)] bg-[var(--paper)]/75 p-5 space-y-4">
-      <div className="cc-reading-column text-sm font-semibold text-[var(--ink)] leading-relaxed">
-        <StreamMarkdown content={item.prompt} lang={lang} />
+    <div className="study-stack">
+      <div className="study-between">
+        <span className="study-eyebrow">
+          {zh ? `回忆 ${item.answers.length} 个采分点` : `Recall ${item.answers.length} key points`}
+        </span>
+        {!peeked && !checked && (
+          <button type="button" className="study-quiet" disabled={busy} onClick={onSkip}>
+            {zh ? '跳过' : 'Skip'}<ArrowRight size={15} />
+          </button>
+        )}
       </div>
-      <div className="rounded-xl border border-[var(--line)] bg-[var(--card)] p-4 text-sm leading-loose cc-reading-column">
+      <StreamMarkdown content={item.prompt} className="study-question" lang={lang} />
+      <div className="study-cloze">
         {item.fragments.map((frag, fi) => {
           if (frag.kind === 'text') return <span key={fi}>{frag.text}</span>;
           const i = frag.index;
           const visible = checked !== null || revealed.includes(i);
           return (
-            <span key={fi} className="inline-flex flex-wrap gap-1 items-center max-w-full align-middle">
+            <span key={fi} className="study-cloze-pair">
               <input
                 aria-label={(zh ? '填写采分点 ' : 'Answer ') + (i + 1)}
                 data-testid={'cloze-input-' + i}
-                type="text" autoComplete="off" spellCheck={false}
-                disabled={busy || checked !== null}
-                className="w-32 max-w-full rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-sm"
+                type="text"
+                autoComplete="off"
+                spellCheck={false}
+                readOnly={busy || checked !== null}
+                placeholder={String(i + 1)}
                 value={responses[i] ?? ''}
                 onChange={event => {
                   const next = responses.slice();
                   next[i] = event.target.value;
                   setResponses(next);
                 }}
+                onKeyDown={event => {
+                  if (!submitKey(event, i !== item.answers.length - 1)) return;
+                  event.preventDefault();
+                  check();
+                }}
               />
               <button
                 type="button"
                 data-testid={'cloze-blank-' + i}
-                data-revealed={visible ? 'true' : 'false'}
+                data-revealed={visible}
+                data-hit={checked?.hits[i]}
+                aria-pressed={visible}
                 disabled={busy || checked !== null}
                 onClick={() => reveal(visible ? revealed.filter(n => n !== i) : [...revealed, i])}
-                className="cc-cloze-capsule break-all"
+                className="study-quiet"
               >
                 {checked ? (checked.hits[i] ? '✓ ' : '✗ ') : ''}
                 {visible ? item.answers[i] : (zh ? '揭晓 ' : 'Reveal ') + (i + 1)}
@@ -69,69 +97,69 @@ export function ClozeRecall({ item, lang, busy, onSkip, onReview }: {
           );
         })}
       </div>
-      {!checked && !peeked ? (
-        <ConfidencePicker lang={lang} value={confidence} onChange={setConfidence} />
-      ) : null}
-      <div className="flex flex-wrap items-center gap-2 text-xs">
+      {!checked && !peeked && <ConfidencePicker lang={lang} value={confidence} onChange={setConfidence} />}
+      {assisted && (
+        <span className="study-assistance" role="status">
+          {peeked ? zh ? '已看答案，本次不计闭卷通过' : 'Revealed · assisted attempt'
+            : zh ? '开卷复习按辅助回忆记录' : 'Open-book review counts as assisted'}
+        </span>
+      )}
+      <div className="study-between">
         {checked ? (
-          <span role="status" className="font-semibold">
+          <strong role="status" className="study-score" data-perfect={checked.perfect && !assisted}>
             {checked.correct}/{checked.total} · {checked.score}%
-          </span>
+          </strong>
         ) : (
           <>
             <button
-              type="button" disabled={busy || !attempted}
+              type="button"
+              disabled={busy}
+              className="study-quiet"
+              onClick={() => reveal(item.answers.map((_, i) => i))}
+            >
+              <Eye size={15} />{zh ? '全部揭晓' : 'Reveal all'}
+            </button>
+            <button
+              type="button"
+              disabled={busy || !attempted}
               data-testid="cloze-check"
-              onClick={() => setChecked(scoreCloze(item, responses))}
-              className="rounded-xl bg-[var(--solid)] px-3 py-1.5 font-semibold text-[var(--solid-ink)] cursor-pointer disabled:opacity-50"
+              onClick={check}
+              className="study-primary"
             >
               {zh ? '核对填空' : 'Check answers'}
             </button>
-            <button
-              type="button" disabled={busy}
-              onClick={() => reveal(item.answers.map((_, i) => i))}
-              className="rounded-xl border border-[var(--line)] px-3 py-1.5 cursor-pointer"
-            >
-              {zh ? '一键全揭晓' : 'Reveal All'}
-            </button>
           </>
         )}
-        {peeked ? <span>{zh ? '已看答案，本次不计闭卷通过' : 'Revealed · assisted attempt'}</span> : null}
-      </div>
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--line)]/60">
-        <button
-          type="button" disabled={busy || peeked || checked !== null} onClick={onSkip}
-          className="rounded-xl border border-[var(--line)] px-3.5 py-2 text-xs font-medium text-[var(--mute)] cursor-pointer"
-        >
-          {zh ? '跳过下一张 →' : 'Skip →'}
-        </button>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {([
-            [1, '再来', 'Again', 'cc-badge-danger'],
-            [3, '不确定', 'Hard', 'cc-badge-warn'],
-            [4, '秒记住', 'Good', 'cc-badge-good'],
-          ] as const).map(([level, zhLabel, enLabel, cls]) => (
-            <button
-              key={level}
-              type="button"
-              disabled={busy || (attempted && !checked && !peeked) || (level > 1 && (peeked || !checked?.perfect))}
-              onClick={() => onReview({
-                card_id: item.cardId,
-                mastery_level: level,
-                closed_book: Boolean(checked?.perfect && !peeked),
-                peeked_answer: peeked,
-                uncertain: level === 3,
-                timezone: getLocalTimezone(),
-                duration_ms: clock.milliseconds(),
-                ...(checked && !peeked && { recall_score: checked.correct / checked.total }),
-                ...(checked && !peeked && confidence !== null && { confidence }),
-              })}
-              className={cn('rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer disabled:opacity-50', cls)}
-            >
-              {zh ? zhLabel : enLabel}
-            </button>
-          ))}
-        </div>
+        {(checked || peeked) && (
+          <div className="study-row">
+            {([
+              [1, '再来', 'Again'],
+              [3, '不确定', 'Hard'],
+              [4, '掌握', 'Good'],
+            ] as const).filter(([level]) => level === 1 || (!assisted && checked?.perfect)).map(([level, zhLabel, enLabel]) => (
+              <button
+                key={level}
+                type="button"
+                data-testid={`cloze-rate-${level}`}
+                disabled={busy}
+                onClick={() => onReview({
+                  card_id: item.cardId,
+                  mastery_level: level,
+                  closed_book: Boolean(checked?.perfect && !assisted),
+                  peeked_answer: peeked,
+                  uncertain: level === 3,
+                  timezone: getLocalTimezone(),
+                  duration_ms: clock.milliseconds(),
+                  ...(checked && !peeked && { recall_score: checked.correct / checked.total }),
+                  ...(checked && !peeked && confidence !== null && { confidence }),
+                })}
+                className={level === 4 ? 'study-primary' : 'study-secondary'}
+              >
+                {zh ? zhLabel : enLabel}
+              </button>
+            ))}
+          </div>
+        )}
       </div>
     </div>
   );

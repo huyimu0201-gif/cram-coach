@@ -1,4 +1,5 @@
-import { splitScoringPoints } from './antiFakeMastery';
+import { prepareRetest, splitScoringPoints } from './antiFakeMastery';
+import type { SrsCard } from './types';
 import { equivalentAnswer } from './recallAnswer';
 
 export interface ClozeCard {
@@ -8,7 +9,25 @@ export interface ClozeCard {
   tier?: string | null;
   template?: string;
   card_type?: string;
+  recall_target?: string | null;
+  question_id?: number | null;
 }
+// Project once per queue load. Reading a shuffled question never rewrites
+// the server card, alters the rating, or changes order during an attempt.
+export function reviewPresentation(card: SrsCard, now = Date.now()): SrsCard {
+  const retest = card.choice_retest;
+  const answer = card.recall_target;
+  if (!retest || !answer || !/^[A-H]{1,8}$/.test(answer) || !card.front.endsWith(retest.options)
+    || !(card.back === answer || card.back.startsWith(answer + '\n'))) return card;
+  const order = prepareRetest(retest.options, retest, now);
+  if (order.options === retest.options) return card;
+  const display = order.toDisplay(answer);
+  return {
+    ...card, front: card.front.slice(0, -retest.options.length) + order.options,
+    recall_target: display, back: display + card.back.slice(answer.length),
+  };
+}
+
 export type ClozeFragment = { kind: 'text'; text: string } | { kind: 'blank'; index: number };
 export interface ClozeItem {
   cardId: number;
@@ -70,6 +89,16 @@ export function buildClozeDeck(cards: readonly ClozeCard[], courseTemplate = '',
   for (const card of [...cards].sort((a, b) => priority(b) - priority(a))) {
     if (deck.length >= limit) break;
     const item: ClozeItem = { cardId: card.id, prompt: card.front, fragments: [], answers: [] };
+    if (card.question_id != null || card.card_type === 'question') {
+      // A question back contains both reference and explanation. Never let
+      // filling an arbitrary word in the explanation pass the original.
+      if (!card.recall_target?.trim()) continue;
+      item.fragments.push({ kind: 'blank', index: 0 });
+      item.answers.push(card.recall_target);
+      hideCopies(item);
+      deck.push(item);
+      continue;
+    }
     // Reasoning and transfer cards introduce their evidence with self-rating
     // instructions. Only the evidence can supply recall targets.
     const body = card.back.replace(/^[\s\S]*?原页依据[:：]\s*/, '')

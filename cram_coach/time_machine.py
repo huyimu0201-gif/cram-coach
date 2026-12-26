@@ -217,6 +217,17 @@ def _checkpoint(db, data, kind):
     return _describe(target, day, kind)
 
 
+def undo_checkpoint(db, data):
+    """Copy the committed library while the restoring writer holds its reservation."""
+    if not db.in_transaction:
+        raise ValueError("Missing restore transaction")
+    data = Path(data).resolve()
+    # SQLite's backup API needs a separate reader during BEGIN IMMEDIATE.
+    live = (data / "study.sqlite").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(live, uri=True)) as reader:
+        return _checkpoint(reader, data, "undo")["snapshot_id"]
+
+
 def _restore(db, data, snapshot_id):
     from . import snapshots
 
@@ -240,17 +251,13 @@ def _restore(db, data, snapshot_id):
                 "SELECT 1 FROM sqlite_master WHERE name='courses' AND type='table'"
             ).fetchone():
                 raise ValueError("Invalid snapshot")
-            # Reserve the live writer before capturing the undo image. SQLite's
-            # backup API requires a different reader while this reservation exists.
-            live = (data / "study.sqlite").as_uri() + "?mode=ro"
-            with closing(sqlite3.connect(live, uri=True)) as reader:
-                undo = _checkpoint(reader, data, "undo")
+            undo = undo_checkpoint(db, data)
             # Only copy known rows, in one transaction. Existing readers and pool
             # handles keep the same database file and see the commit atomically.
             result = snapshots._replace(src, db, None, None, True, False)
     except sqlite3.Error as exc:
         raise ValueError("Unable to restore snapshot") from exc
-    return result | dict(snapshot_id=snapshot_id, undo_snapshot_id=undo["snapshot_id"])
+    return result | dict(snapshot_id=snapshot_id, undo_snapshot_id=undo)
 
 
 def dispatch(db, data, action, args):

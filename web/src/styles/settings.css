@@ -1,0 +1,283 @@
+/* Settings and materials share a drawer grid and the same keyboard affordances. */
+.nw-form {
+  --form-gutter: clamp(16px, 3vw, 28px);
+  --form-gap: 20px;
+  --field-h: 42px;
+  --field-gap: 12px;
+  --section-bg: var(--card);
+  color: var(--ink);
+  background: var(--paper);
+  font-size: 14px;
+  line-height: 1.55;
+  padding-block: env(safe-area-inset-top, 0) env(safe-area-inset-bottom, 0);
+  color-scheme: inherit;
+  text-wrap: pretty;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
+:root[data-density="compact"] .nw-form {
+  --form-gutter: 20px;
+  --form-gap: 14px;
+  --field-gap: 9px;
+  --field-h: 36px;
+}
+
+.nw-form, .nw-form :is(section, div, label, details, p, h3, input, select) { min-width: 0 }
+.nw-form :is(button, select, summary, input[type="checkbox"]) { cursor: pointer }
+.nw-form :is(button, input, select):disabled { cursor: not-allowed; opacity: .62 }
+.nw-form .nw-form-head, .nw-form .nw-form-tabs, .nw-form .nw-form-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding-inline: var(--form-gutter);
+  background: var(--card);
+  flex-shrink: 0;
+}
+.nw-form .nw-form-head {
+  justify-content: space-between;
+  padding-block: 16px 8px;
+}
+.nw-form .nw-form-head h2 { font-size: 21px; font-weight: 680; letter-spacing: -.02em }
+.nw-form .nw-form-tabs {
+  gap: clamp(9px, 2vw, 23px);
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.nw-form-tabs [role="tab"] {
+  min-height: 46px;
+  flex-shrink: 0;
+  position: relative;
+  color: var(--mute);
+  font-size: 14px;
+  font-weight: 560;
+  padding-inline: 2px;
+  white-space: nowrap;
+}
+.nw-form-tabs [role="tab"][aria-selected="true"] { color: var(--accent); font-weight: 670 }
+.nw-form .nw-form-short { display: none }
+.nw-form-tabs [role="tab"][aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 3px;
+  border-radius: 3px 3px 0 0;
+  background: currentColor;
+}
+.nw-form .nw-form-foot {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  padding-block: 14px;
+  border-top: 1px solid var(--line);
+}
+.nw-form-page[hidden] { display: none }
+.nw-form-page:not([hidden]) {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: var(--form-gap) var(--form-gutter) 28px;
+  scroll-padding-block: 14px;
+}
+.nw-form-page > * + * { margin-top: var(--form-gap) }
+.nw-form :is(.nw-form-page, [role="tab"]):focus-visible { outline-offset: -3px }
+.nw-form .nw-form-card {
+  background: var(--section-bg);
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  padding: min(var(--form-gap), 18px);
+}
+.nw-form-card > * + *, .nw-form-stack > * + * { margin-top: var(--field-gap) }
+.nw-form h3, .nw-form-row, .nw-form-toggle, .nw-form-option, .nw-form-actions, .nw-form-button {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.nw-form h3 { font-size: 16px; font-weight: 640; letter-spacing: -.01em }
+.nw-form h3 svg { color: var(--accent); flex-shrink: 0 }
+.nw-form strong { font-weight: 620 }
+.nw-form-row, .nw-form-toggle { justify-content: space-between; gap: var(--field-gap) }
+.nw-form-row, .nw-form-actions { flex-wrap: wrap }
+.nw-form-row .nw-form-button.plain { min-height: 32px; padding-block: 4px }
+.nw-form-help, .nw-form small { color: var(--mute); font-size: 13px; line-height: 1.6 }
+.nw-form .nw-form-help + .nw-form-help, .nw-form :is(h3, strong) + .nw-form-help { margin-top: 4px }
+.nw-form .nw-form-code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; overflow-wrap: anywhere }
+.nw-form details > summary { font-weight: 600; min-height: 36px; align-content: center }
+.nw-form details > summary::marker { color: var(--mute) }
+.nw-form details[open] > summary { color: var(--accent) }
+.nw-form .nw-form-note {
+  font-size: 14px;
+  background: var(--tint);
+  color: var(--accent);
+  padding: 12px 14px;
+  border-radius: 12px;
+}
+.nw-form .nw-form-note.warn { background: var(--warn-tint); color: var(--warn) }
+.nw-form .nw-form-note.danger { background: var(--danger-tint); color: var(--danger) }
+.nw-form .nw-form-note.good { background: var(--good-tint); color: var(--good) }
+.nw-form .nw-form-button {
+  min-height: var(--field-h);
+  display: inline-flex;
+  justify-content: center;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  padding: 7px 14px;
+  font-size: 14px;
+  font-weight: 580;
+  background: var(--card);
+  color: var(--ink);
+  transition: background-color 140ms ease, border-color 140ms ease, transform 125ms ease-out;
+}
+.nw-form .nw-form-button svg { flex-shrink: 0 }
+.nw-form .nw-form-button.primary { color: var(--solid-ink); background: var(--solid); border-color: transparent }
+.nw-form .nw-form-button.danger { background: var(--danger); color: var(--card); border-color: transparent }
+.nw-form .nw-form-button:is(.primary, .danger):disabled {
+  color: var(--mute);
+  background: var(--paper);
+  border-color: var(--line);
+  opacity: 1;
+}
+.nw-form .nw-form-button.plain { color: var(--accent); border-color: transparent; background: none; padding-inline: 4px }
+.nw-form .nw-form-button.icon { color: var(--mute); min-width: var(--field-h); padding: 8px; flex-shrink: 0 }
+.nw-form .nw-form-button[aria-pressed="true"] { background: var(--tint); color: var(--accent); border-color: var(--accent) }
+.nw-form .nw-form-button:not(:disabled):active { transform: scale(.98) }
+.nw-form .nw-form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--field-gap) }
+.nw-form .nw-form-field { display: grid; gap: 6px; font-weight: 550; align-content: start }
+.nw-form .nw-form-input {
+  width: 100%;
+  max-width: 100%;
+  min-height: var(--field-h);
+  background-color: var(--paper);
+  color: var(--ink);
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  padding: 8px 11px;
+  font-size: 14px;
+  font-weight: 450;
+  line-height: 1.4;
+  transition: border-color 130ms ease;
+}
+.nw-form .nw-form-input::placeholder { color: var(--mute); opacity: 1 }
+.nw-form .nw-form-input:focus { border-color: var(--accent) }
+.nw-form label.nw-form-option {
+  min-height: 38px;
+  cursor: pointer;
+  gap: 10px;
+}
+.nw-form input[type="checkbox"] { width: 17px; height: 17px; accent-color: var(--solid); flex-shrink: 0 }
+.nw-form .nw-form-toggle [role="switch"] {
+  width: 48px;
+  height: 44px;
+  flex-shrink: 0;
+  display: grid;
+  align-items: center;
+}
+.nw-form .nw-form-toggle [role="switch"] span {
+  width: 46px;
+  height: 26px;
+  padding: 3px;
+  background: var(--mute);
+  border-radius: 20px;
+  transition: background-color 150ms ease;
+}
+.nw-form .nw-form-toggle [role="switch"] span::after {
+  display: block;
+  content: "";
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--card);
+  transition: transform 170ms cubic-bezier(.22, 1, .36, 1), background-color 150ms ease;
+}
+.nw-form .nw-form-toggle [role="switch"][aria-checked="true"] span { background: var(--solid) }
+.nw-form .nw-form-toggle [role="switch"][aria-checked="true"] span::after {
+  transform: translateX(20px);
+  background: var(--solid-ink);
+}
+.nw-form .nw-form-list > * + * { border-top: 1px solid var(--line); padding-top: 12px; margin-top: 12px }
+.nw-form .nw-form-radio-row { display: flex; gap: 8px; flex-wrap: wrap }
+.nw-form .nw-form-radio-row .nw-form-button { flex: 1 1 auto; padding-inline: 8px }
+.nw-form .nw-form-button.truncated { max-width: 100%; justify-content: flex-start }
+.nw-form .nw-form-ellipsis { overflow: hidden; white-space: nowrap; text-overflow: ellipsis }
+.nw-form .nw-form-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(78px, 1fr)); gap: 10px }
+.nw-form .nw-form-kpis dt { color: var(--mute); font-size: 13px }
+.nw-form .nw-form-kpis dd { font-size: 17px; font-weight: 610 }
+.nw-form .nw-form-inline { display: flex; align-items: center; gap: 8px }
+.nw-form .nw-form-inline > :first-child { flex: 1 1 auto }
+.nw-form .nw-form-inline > button { flex-shrink: 0 }
+.nw-form .nw-form-model { display: grid; grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr); gap: var(--field-gap) }
+.nw-form .nw-form-model:has(> :only-child) { grid-template-columns: minmax(0, 1fr) }
+.nw-form .nw-form-progress { color: var(--accent) }
+.nw-form .nw-form-compact-list { overflow-y: auto; max-height: min(42vh, 380px); scroll-padding-block: 10px }
+.nw-form .nw-form-change { margin-inline-end: auto; font-size: 13px; color: var(--mute) }
+
+@media (hover: hover) and (pointer: fine) {
+  .nw-form .nw-form-input:hover, .nw-form .nw-form-button:not(.plain, .primary, .danger, :disabled):hover { border-color: var(--accent) }
+  .nw-form .nw-form-button.plain:not(:disabled):hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px }
+  .nw-form .nw-form-button.icon:not(:disabled):hover { background: var(--side) }
+  .nw-form .nw-form-button.primary:not(:disabled):hover { background: color-mix(in srgb, var(--solid) 91%, var(--ink)) }
+  .nw-form .nw-form-tabs [role="tab"]:hover { color: var(--ink) }
+}
+@media (pointer: coarse), (max-width: 700px) {
+  .nw-form, :root[data-density="compact"] .nw-form { --field-h: 44px }
+  .nw-form .nw-form-input { font-size: 16px }
+  .nw-form label.nw-form-option, .nw-form details > summary, .nw-form-row .nw-form-button.plain { min-height: 44px }
+}
+@media (max-width: 540px) {
+  .nw-form .nw-form-head { padding-block: 9px 5px }
+  .nw-form .nw-form-grid:not(.pair), .nw-form .nw-form-model { grid-template-columns: minmax(0, 1fr) }
+  .nw-form .nw-form-foot { padding-block: 10px; gap: 6px }
+  .nw-form .nw-form-foot .nw-form-button { padding-inline: 11px }
+  .nw-form .nw-form-head h2 { font-size: 19px }
+  .nw-form .nw-form-tabs { gap: 15px }
+}
+@media (prefers-reduced-motion: reduce) {
+  .nw-form .nw-form-button, .nw-form .nw-form-toggle [role="switch"] span,
+  .nw-form .nw-form-toggle [role="switch"] span::after { transition: none }
+  .nw-form .nw-form-button:not(:disabled):active { transform: none }
+}
+.nw-form .nw-form-config { min-width: 0; margin: 0; padding: 0; border: 0 }
+.nw-form .nw-form-config > * + * { margin-top: var(--form-gap) }
+.nw-form .nw-form-sticky-submit {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  position: sticky;
+  bottom: -28px;
+  margin: var(--form-gap) calc(-1 * var(--form-gutter)) -28px;
+  padding: 14px var(--form-gutter);
+  border-top: 1px solid var(--line);
+  background: var(--card);
+}
+.nw-form #import-page-import { scroll-padding-block-end: 82px }
+.nw-form .nw-form-report:empty { display: none }
+.nw-form .nw-form-report:not(:empty) + * { margin-top: var(--form-gap) }
+.nw-form .nw-form-tier-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 14px }
+.nw-form .nw-form-segment {
+  display: inline-flex;
+  gap: 2px;
+  background: var(--side);
+  border-radius: 11px;
+  padding: 3px;
+}
+.nw-form .nw-form-segment button {
+  min-width: 44px;
+  min-height: var(--field-h);
+  padding: 6px 10px;
+  background: transparent;
+  color: var(--mute);
+  border-radius: 9px;
+  font-weight: 620;
+}
+.nw-form .nw-form-segment [aria-pressed="true"] { color: var(--solid-ink); background: var(--solid) }
+.nw-form .nw-form-split-table { width: 100%; text-align: left; border-collapse: collapse }
+.nw-form .nw-form-split-table :is(th, td) { border-bottom: 1px solid var(--line); padding: 8px 4px }
+.nw-form .nw-form-split-table th { background: var(--card); position: sticky; top: 0 }
+@media (max-width: 450px) {
+  .nw-form .nw-form-long { display: none }
+  .nw-form .nw-form-short { display: inline }
+  .nw-form .nw-form-tabs { justify-content: space-between; gap: 8px }
+  .nw-form .nw-form-tier-row { grid-template-columns: minmax(0, 1fr); gap: 8px }
+  .nw-form .nw-form-tier-row .nw-form-segment button { flex: 1 }
+}

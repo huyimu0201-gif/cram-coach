@@ -44,6 +44,7 @@ TYPES = {
     ".svg": "image/svg+xml",
     ".woff2": "font/woff2",
     ".webp": "image/webp",
+    ".png": "image/png",
     ".ico": "image/x-icon",
 }
 
@@ -250,6 +251,17 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
 
+    def handle_one_request(self):
+        # Offline switches can reset an idle browser preconnect/keep-alive.
+        # Only ignore a reset before the next HTTP request has even arrived.
+        self.raw_requestline = b""
+        try:
+            super().handle_one_request()
+        except ConnectionResetError:
+            if self.raw_requestline:
+                raise
+            self.close_connection = True
+
     def send(
         self,
         obj,
@@ -367,7 +379,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.command == "GET":
             if not path.startswith(("/api/", "/events/", "/export/", "/media/")):
                 return True
-            if not path.startswith("/api/mobile/snapshot/"):
+            if path != "/api/mobile/courses" and not path.startswith(
+                "/api/mobile/snapshot/"
+            ):
                 return False
         elif path == "/api/lan/pair":
             return True
@@ -396,12 +410,23 @@ class Handler(BaseHTTPRequestHandler):
                     ),
                 )
             )
+        if path == "/api/mobile/courses":
+            # The desktop RPC includes course metadata and is not a LAN route.
+            # A paired device needs only active names and the closed-exam gate.
+            with self.server.pool.lease() as db:
+                return self.send(mobile.courses(db))
         snap = re.fullmatch(r"/api/mobile/snapshot/([^/]+)", path)
         if snap or path == "/api/course/node-digest":
             try:
                 with self.server.pool.lease() as db:
                     if snap:
-                        out = mobile.snapshot(db, unquote(snap[1], errors="strict"))
+                        query = parse_qs(self.path.partition("?")[2])
+                        out = mobile.snapshot(
+                            db,
+                            unquote(snap[1], errors="strict"),
+                            timezone=query.get("timezone", [None])[0],
+                            scoped=True,
+                        )
                     else:
                         query = parse_qs(self.path.partition("?")[2])
                         db.execute("BEGIN")
@@ -526,7 +551,7 @@ class Handler(BaseHTTPRequestHandler):
         name = "index.html" if path == "/" else path[1:]
         if not re.fullmatch(
             r"manifest\.webmanifest|favicon\.ico|[\w-]+\.(?:js|html|css|svg)|"
-            r"assets/(?!.*\.\.)[\w.-]+\.(?:js|css|webp|svg|woff2)|"
+            r"assets/(?!.*\.\.)[\w.-]+\.(?:js|css|webp|svg|woff2|png)|"
             r"vendor/katex/(?:katex\.min\.(?:css|js)|fonts/[\w-]+\.woff2)",
             name,
             re.ASCII,
@@ -535,7 +560,7 @@ class Handler(BaseHTTPRequestHandler):
         f = STATIC / name
         if not f.is_file() or f.is_symlink() or f.resolve() != STATIC.resolve() / name:
             return self.send({}, 404)
-        charset = "" if f.suffix in (".woff2", ".webp", ".ico") else "; charset=utf-8"
+        charset = "" if f.suffix in (".woff2", ".webp", ".ico", ".png") else "; charset=utf-8"
         self.send(f.read_bytes(), mime=TYPES[f.suffix] + charset)
 
     def locked(self, exc):
@@ -814,8 +839,8 @@ class StudyServer(ThreadingHTTPServer):
         self._maintenance_at = 0
         self._maintenance_thread = None
         # Run migrations and the daily hot backup even before the first API call.
-        with self.pool.lease():
-            pass
+        with self.pool.lease() as db:
+            mobile.ensure_scopes(db)
         self.jobs = Jobs(data)
         super().__init__(("0.0.0.0" if lan else "127.0.0.1", port), Handler)
         if tls:

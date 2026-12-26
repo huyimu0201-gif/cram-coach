@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react';
+import { useRef, type ReactNode } from 'react';
+import { useDialogFocus } from '@/lib/dialogFocus';
 import { createPortal } from 'react-dom';
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react';
 import { useOverlayLayer } from '@/lib/overlayStack';
@@ -37,6 +38,8 @@ export function VaulDrawerShell({
   dimmerClassName,
   children,
 }: VaulDrawerShellProps) {
+  const ref = useRef<HTMLElement>(null);
+  useDialogFocus(ref, open);
   const { zClass } = useOverlayLayer(overlayId, 'drawer', open, onClose);
   const reduced = Boolean(useReducedMotion());
   const [prefs] = usePrismPrefs();
@@ -62,17 +65,20 @@ export function VaulDrawerShell({
             initial={instant ? { opacity: 1 } : { opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: instant ? 0 : 0.24, ease: 'easeOut' }}
+            transition={{ duration: instant ? 0 : 0.2, ease: 'easeOut' }}
             className={cn('fixed inset-0 bg-black/56', dimmerClassName)}
             onClick={onClose}
           />
           <motion.aside
+            ref={ref}
+            role="dialog"
+            aria-modal="true"
             data-testid={testId}
             initial={{ transform: hidden }}
             animate={{ transform: shown }}
             exit={{ transform: hidden }}
             transition={{
-              duration: instant ? 0 : 0.24,
+              duration: instant ? 0 : 0.2,
               ease: SHEET_EASE,
             }}
             className={cn(

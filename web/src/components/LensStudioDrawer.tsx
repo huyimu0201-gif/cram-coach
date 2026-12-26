@@ -77,7 +77,7 @@ export function LensStudioDrawer({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = filename || (id ? `lens-${id}.json` : 'cram-coach-lenses.json');
+      a.download = filename || (id ? `lens-${id}.json` : 'naiwa-coach-lenses.json');
       document.body.appendChild(a);
       a.click();
       a.remove();

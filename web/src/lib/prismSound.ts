@@ -1,4 +1,4 @@
-/* Cram Coach v4 · Pure Web Audio Micro-Tactile Synthesizer
+/* NaiWa Coach v4 · Pure Web Audio Micro-Tactile Synthesizer
  * Adapted from Conductor prism-sound.js (recipes: pebble, snap, glint, crystal, uplink).
  * Zero external audio assets; lazy AudioContext unlock; strictly silent when muted/hidden/reduced-motion.
  */

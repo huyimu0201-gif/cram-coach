@@ -1,4 +1,4 @@
-/* Cram Coach v5 · Liquid-Glass Bevel Refraction, Perimeter Sweep & Specular Rim Engine
+/* NaiWa Coach v5 · Liquid-Glass Bevel Refraction, Perimeter Sweep & Specular Rim Engine
  * Strictly CSP-compliant: uses Blob URLs (img-src 'self' blob:), zero inline styles, zero data: URLs.
  */
 

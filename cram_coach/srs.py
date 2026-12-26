@@ -299,6 +299,30 @@ def retrievability(row, when, parameters=None):
         return None
 
 
+def _review_streak(db, course, now, zone):
+    """Count consecutive local review days. Visiting the dashboard never counts."""
+    today = now.astimezone(zone).date()
+    rows = db.execute(
+        """SELECT l.review_time_ms FROM review_logs l
+           JOIN available_cards c ON c.id=l.card_id
+           WHERE c.course=? AND l.review_time_ms BETWEEN 0 AND ?
+           ORDER BY l.review_time_ms DESC""",
+        (course, int(now.timestamp() * 1000)),
+    )
+    count = 0
+    last = None
+    for (stamp,) in rows:
+        day = datetime.fromtimestamp(stamp / 1000, zone).date()
+        if day == last:
+            continue
+        # A streak through yesterday is still live until local midnight.
+        if ((last or today) - day).days > 1:
+            break
+        count += 1
+        last = day
+    return count
+
+
 def exam_readiness(db, course, *, timezone=None, now=None):
     """Estimate recall without any further study. Never expose card contents."""
     zone = mastery.user_zone(timezone)
@@ -369,6 +393,7 @@ def exam_readiness(db, course, *, timezone=None, now=None):
         projected_at=target.isoformat() if target else None,
         state=state,
         personalized=weights != SCHEDULER.parameters,
+        review_streak=_review_streak(db, course, now, zone),
         **summary(totals.pop("all", Counter())),
         by_tier={key: summary(value) for key, value in totals.items()},
         metrics=dict(metrics),
@@ -1054,6 +1079,32 @@ def review(db, course, data, *, when=None):
     return {"card": card, "metrics": dict(measures)}
 
 
+def _attach_review_keys(db, course, cards, zone):
+    """Batch exact question targets for cloze and choice retests, never parse explanations."""
+    wanted = defaultdict(list)
+    for card in cards:
+        if card["question_id"] is not None:
+            wanted[card["question_id"]].append(card)
+    if not wanted:
+        return
+    for qid, options, answer, passes, last in db.execute(
+        """SELECT q.id,q.options,q.answer,tm.closed_book_passes,tm.last_pass_at
+        FROM active_questions q
+        LEFT JOIN t0_mastery tm ON tm.course=q.course AND tm.qid=q.id
+        WHERE q.course=? AND q.id IN (SELECT value FROM json_each(?))""",
+        (course, json.dumps(list(wanted))),
+    ):
+        for card in wanted[qid]:
+            card["recall_target"] = (answer or "").strip() or None
+            if options and passes and card.get("tier") == "T0":
+                card["choice_retest"] = dict(
+                    qid=qid,
+                    closed_book_passes=passes,
+                    options=options,
+                    **mastery._deadline(last, zone),
+                )
+
+
 def dispatch(conn, course, action, data):
     if action == "exam_readiness":
         return exam_readiness(conn, course, timezone=data.get("timezone"))
@@ -1071,6 +1122,22 @@ def dispatch(conn, course, action, data):
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("Expected limit 1..500")
         cram = mastery.flag(data, "cram_24h_mode")
+        if "focus_card_id" in data:
+            # A time-budgeted concept task deliberately targets one card. It
+            # may not be due yet. Never substitute the first unrelated card.
+            card_id = data["focus_card_id"]
+            if type(card_id) is not int or not 0 < card_id < 2**63:
+                raise ValueError("Invalid card id")
+            row = conn.execute(
+                """SELECT 1 FROM scheduled_cards s JOIN concepts c
+                   ON c.id=s.concept_id AND c.course=s.course AND c.active
+                   WHERE s.course=? AND s.id=? AND s.question_id IS NULL""",
+                (course, card_id),
+            ).fetchone()
+            if not row:
+                raise LookupError("Unknown study-plan card")
+            card = _get(conn, course, card_id, visible=True, post_exam=post_exam)
+            return {"cards": [card]}
         cards = due_cards(
             conn,
             course,
@@ -1081,15 +1148,15 @@ def dispatch(conn, course, action, data):
             timezone=zone.key,
             post_exam=post_exam,
         )
-        return {
-            "cards": [
-                dict(
-                    _public_card(conn, course, r, post_exam=post_exam),
-                    dispute_priority=bool(r["dispute_priority"]),
-                )
-                for r in cards
-            ]
-        }
+        public = [
+            dict(
+                _public_card(conn, course, r, post_exam=post_exam),
+                dispute_priority=bool(r["dispute_priority"]),
+            )
+            for r in cards
+        ]
+        _attach_review_keys(conn, course, public, zone)
+        return {"cards": public}
     if action == "review":
         return review(conn, course, data)
     if action == "mistake_radar":

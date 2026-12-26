@@ -2,58 +2,55 @@ import { bindShortcuts } from '@/lib/shortcuts';
 import { useOverlayGuard } from '@/lib/overlayStack';
 import { createStore, useStore, useWorkspace } from '@/lib/workspaceStore';
 import { optimisticUpdate } from '@/lib/queryCache';
-import { computeWeightedChecklist, prepareRetest, scoreChecklist, splitScoringPoints } from '@/lib/antiFakeMastery';
-import { buildClozeDeck } from '@/lib/clozeEngine';
+import { useAttemptDraft } from '@/lib/useAttemptDraft';
+import { prepareRetest } from '@/lib/antiFakeMastery';
+import { buildClozeDeck, reviewPresentation } from '@/lib/clozeEngine';
 import { ConfidencePicker, useRecallClock } from '@/components/RecallControls';
 import { ClozeRecall } from '@/components/ClozeRecall';
 import { EMPTY_ASSETS } from '@/lib/assets';
 import { DraftSlot, useDraft } from '@/components/ui/DraftSlot';
 import { VaulDrawerShell } from '@/components/ui/VaulDrawerShell';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ColumnDef } from '@tanstack/react-table';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
-  ArrowRight,
-  Brain,
-  CheckCircle2,
-  FileText,
-  ImagePlus,
-  Layers,
-  Loader2,
-  PanelLeftOpen,
-  Radar,
-  RefreshCw,
-  RotateCw,
-  ShieldCheck,
-  Sparkles,
-  Star,
-  Tag,
-  Zap,
+  ArrowRight, ArrowRightLeft, BookOpenCheck, Brain, CheckCircle2, ChevronDown,
+  Clock3, Eye, FileText, Layers, Loader2, RefreshCw, Sparkles, Star, Tag, Zap,
 } from 'lucide-react';
-import { AnimatePresence, motion } from 'motion/react';
-import { apiPost, getMediaUrl, uploadMedia } from '@/lib/api';
-import { MASTERY_LEVELS, MISTAKE_TAGS, PRACTICE_STEPS, mistakeTagLabel } from '@/lib/i18n';
+import { apiPost, getMediaUrl } from '@/lib/api';
+import { MASTERY_LEVELS, PRACTICE_STEPS } from '@/lib/i18n';
 import type {
   Lang,
   MasteryLevel,
   MediaItem,
-  MistakeRadarResponse,
+
   MistakeTag,
   PracticeState,
   SrsCard,
 } from '@/lib/types';
-import { cn, formatDueRelative, formatTimeMs, getLocalTimezone } from '@/lib/utils';
+import { formatDueRelative, getLocalTimezone } from '@/lib/utils';
+import { planCheckpoint, submitKey, type PracticeFocusPlan } from '@/lib/studyFlow';
+import { HandwritingInput, StudyComparison, StudySteps } from '@/components/StudyPrimitives';
+import { PracticeChoices, ReviewNotes, Timing } from '@/components/PracticeControls';
+import { PracticeGrade } from '@/components/PracticeGrade';
 import { playSound } from '@/lib/prismSound';
 import { StreamMarkdown } from '@/components/ui/StreamMarkdown';
 import { SourcePane } from '@/components/SourcePane';
-import { DropzoneField } from '@/components/ui/DropzoneField';
-import { DataTable } from '@/components/ui/DataTable';
+
 import { NumberFlow } from '@/components/ui/NumberFlow';
 import { EmptyIllustration } from '@/components/ui/OpticalBadge';
-import { TraceCapsule } from '@/components/ui/TraceCapsule';
+
 import { InlineMediaText } from '@/components/ui/InlineMediaText';
-import { PrismImageLightbox, PrismProgressBar } from '@/components/ui/PrismPrimitives';
+import { PrismImageLightbox } from '@/components/ui/PrismPrimitives';
 import { toast } from '@/components/ui/sonner';
+import '@/styles/study.css';
+
+const tabs = [
+  { id: 'drill', zh: '分步练习', en: 'Practice', Icon: BookOpenCheck },
+  { id: 'fsrs', zh: '到期闪卡', en: 'Due cards', Icon: Layers },
+  { id: 'cloze', zh: '挖空回忆', en: 'Cloze', Icon: Brain },
+] as const;
+type PracticeTab = typeof tabs[number]['id'];
+
+const PracticeRadar = lazy(() => import('@/components/PracticeRadar'));
 
 export interface PracticeViewProps {
   course: string;
@@ -69,6 +66,12 @@ export interface PracticeViewProps {
   ) => Promise<T | null>;
   onOpenSettings: () => void;
   lang: Lang;
+  focusPlan?: PracticeFocusPlan | null;
+  cardPlan?: { id: number; firstStepOnly: boolean; minutes: number; remaining: number };
+  onPlanNext?: () => void;
+  planBusy?: boolean;
+  closedBook?: boolean;
+  onProgress?: () => void;
 }
 
 export function PracticeView({
@@ -80,11 +83,23 @@ export function PracticeView({
   onRunAsyncJob,
   onOpenSettings,
   lang,
+  focusPlan,
+  cardPlan,
+  onPlanNext,
+  planBusy = false,
+  closedBook = true,
+  onProgress,
 }: PracticeViewProps) {
+  const zh = lang === 'zh';
   const { study } = useWorkspace();
   const drillFilters = useStore(study.filters);
-  const [subTab, setSubTab] = useState<'drill' | 'fsrs' | 'cloze'>(initialSubTab);
-  const [checkedPoints, setCheckedPoints] = useState<number[]>([]);
+  const [subTab, setSubTab] = useState<PracticeTab>(initialSubTab);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const answerRef = useRef<HTMLTextAreaElement>(null);
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const gradeRef = useRef<HTMLElement>(null);
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
   const [clozeIdx, setClozeIdx] = useState(0);
   const [evergreenBusy, setEvergreenBusy] = useState(false);
 
@@ -99,7 +114,6 @@ export function PracticeView({
   const [busyPractice, setBusyPractice] = useState(false);
   const [intuitionTextDraft, setIntuitionText] = useDraft('');
   const [answerTextDraft, setAnswerText] = useDraft('');
-  const [selectedMastery, setSelectedMastery] = useState<MasteryLevel | null>(null);
   const [selectedTag, setSelectedTag] = useState<MistakeTag | ''>('');
   const [gradeNoteDraft, setGradeNote] = useDraft('');
   const [gradePhoto, setGradePhoto] = useState<MediaItem | null>(null);
@@ -111,36 +125,78 @@ export function PracticeView({
   const step = state?.step ?? 0;
   const solving = step >= 1 && step <= 4;
   const drillClock = useRecallClock(subTab === 'drill' && solving && !busyPractice && !loadingPractice);
+  const checkpoint = planCheckpoint(focusPlan, state);
+  const busy = busyPractice || uploadingPhoto || loadingPractice || planBusy;
+  const sourceKey = `cc_practice_hint_${course}`;
   const openSource = () => {
-    if (solving) setUsedSource(true);
+    if (busy || !state?.page_id) return;
+    if (solving) {
+      setUsedSource(true);
+      try { sessionStorage.setItem(sourceKey, String(state.id)); } catch { /* In-memory evidence remains. */ }
+    }
     if (window.innerWidth < 1024) setMobileSourceOpen(true);
     else setSourceOpen(true);
   };
 
-  // FSRS & Mistake Radar state
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1024px)');
+    function closePane() {
+      setMobileSourceOpen(false);
+      setSourceOpen(false);
+    }
+    mq.addEventListener('change', closePane);
+    return () => mq.removeEventListener('change', closePane);
+  }, []);
+
+  // FSRS queue. The mistake report loads separately, only on demand.
   const cardStore = useMemo(() => createStore<SrsCard[]>([]), [course]);
   const cards = useStore(cardStore);
+  const planId = subTab === 'fsrs' ? cardPlan?.id : undefined;
+  const [reviewedPlanCard, setReviewedPlanCard] = useState(false);
+  const [queueFailed, setQueueFailed] = useState(false);
   const queueVersion = useRef(0);
   const courseVersion = useRef(0);
   useEffect(() => () => {
     queueVersion.current++;
     courseVersion.current++;
   }, [course]);
-  const [radar, setRadar] = useState<MistakeRadarResponse | null>(null);
+  const [showRadar, setShowRadar] = useState(false);
+  const [radarRevision, setRadarRevision] = useState(0);
   const [loadingFsrs, setLoadingFsrs] = useState(false);
   const [generatingCards, setGeneratingCards] = useState(false);
   const [flipped, setFlipped] = useState(false);
   const [reviewTag, setReviewTag] = useState<MistakeTag | ''>('');
   const [reviewNoteDraft, setReviewNote] = useDraft('');
   const [reviewConfidence, setReviewConfidence] = useState<number | null>(null);
-  const cardClock = useRecallClock(subTab === 'fsrs' && !!cards.length && !flipped && !loadingFsrs);
-  const [lastReviewedInfo, setLastReviewedInfo] = useState<{ due_at: string; reps: number } | null>(null);
+  const [reviewAnswer, setReviewAnswer] = useDraft('');
+  const [peeked, setPeeked] = useState(false);
+  const [lastReviewedInfo, setLastReviewedInfo] = useState<{
+    due_at: string; metrics?: { duration_ms?: number; confidence?: number | null; calibration_gap?: number | null };
+  } | null>(null);
   const [submittingReview, setSubmittingReview] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string; meta?: string } | null>(null);
+  const cardBusy = loadingFsrs || generatingCards || submittingReview || evergreenBusy || planBusy;
+  const cardClock = useRecallClock(subTab === 'fsrs' && !!cards.length && !flipped && !cardBusy);
+  const statusVersion = useRef(0);
+  const clearDraft = useCallback(() => {
+    setIntuitionText('');
+    setAnswerText('');
+    setSelectedTag('');
+    setGradeNote('');
+    setGradePhoto(null);
+    setConfidence(null);
+    setUploadingPhoto(false);
+  }, [setIntuitionText, setAnswerText, setGradeNote]);
 
   // Use the current question's server projection. No second request or
   // dependence on the first page of recommendations, even for large courses.
   const [retest, setRetest] = useState(() => prepareRetest(''));
+  useAttemptDraft({
+    type: 'practice', course, clock: drillClock, mapping: retest,
+    store: step === 3 ? intuitionTextDraft : answerTextDraft,
+    attempt: !state ? undefined : state.id && (step === 3 || step === 4)
+      ? [state.id, state.page_id, step].join('/') : null,
+  });
   const currentQuestion = useRef<{ course: string; id: number | null; options: string } | null>(null);
   const enterQuestion = useCallback((res: PracticeState, resume = false) => {
     const previous = currentQuestion.current;
@@ -152,172 +208,208 @@ export function PracticeView({
     }
     currentQuestion.current = { course, id: res.id, options: res.options };
     setRetest(prepareRetest(res.options || '', res.retest?.qid === res.id ? res.retest : null));
-    setConfidence(null);
-    setUsedSource(false);
+    clearDraft();
+    let assisted = false;
+    try {
+      assisted = resume && res.step > 0 && res.step < 5 && sessionStorage.getItem(sourceKey) === String(res.id);
+      if (!assisted) sessionStorage.removeItem(sourceKey);
+    } catch { /* Storage is optional. */ }
+    setUsedSource(assisted);
     setSourceOpen(false);
     setMobileSourceOpen(false);
-    setGradePhoto(null);
     drillClock.reset();
     setState(res);
-  }, [drillClock, course]);
+  }, [drillClock, course, sourceKey, clearDraft]);
 
   const loadPracticeStatus = useCallback(async () => {
-    const version = courseVersion.current;
+    const version = ++statusVersion.current;
     setLoadingPractice(true);
     try {
       const res = await apiPost<PracticeState>('status', { course, lang });
-      if (courseVersion.current !== version) return;
-      enterQuestion(res, true);
+      if (version === statusVersion.current) enterQuestion(res, true);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (version === statusVersion.current) toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoadingPractice(false);
+      if (version === statusVersion.current) setLoadingPractice(false);
     }
   }, [course, lang, enterQuestion]);
 
-  const loadFsrsAndRadar = useCallback(async () => {
+  const resetReview = useCallback(() => {
+    cardClock.reset();
+    setFlipped(false);
+    setPeeked(false);
+    setReviewConfidence(null);
+    setReviewTag('');
+    setReviewNote('');
+    setReviewAnswer('');
+  }, [cardClock, setReviewNote, setReviewAnswer]);
+
+  const loadFsrs = useCallback(async () => {
     const version = ++queueVersion.current;
     const current = () => version === queueVersion.current;
+    setQueueFailed(false);
+    if (planId && reviewedPlanCard) {
+      cardStore.set([]);
+      setLoadingFsrs(false);
+      return;
+    }
     const receiveCards = ({ cards: list = [] }: { cards: SrsCard[] }) => {
       if (!current()) return;
-      if (cardStore.get()[0]?.id !== list[0]?.id) {
-        setFlipped(false);
-        cardClock.reset();
-        setReviewConfidence(null);
-        setReviewTag('');
-        setReviewNote('');
-      }
-      cardStore.set(list);
-      onDueCountChange(list.length);
-    };
-    const receiveRadar = (data: MistakeRadarResponse) => {
-      if (current()) setRadar(data);
+      if (planId && (list.length !== 1 || list[0]?.id !== planId)) throw new Error('Missing study-plan card');
+      if (cardStore.get()[0]?.id !== list[0]?.id) resetReview();
+      cardStore.set(list.map(card => reviewPresentation(card)));
+      const filters = study.filters.get();
+      if (!planId && !filters.only_mistakes && !filters.min_stars && list.length < 100) onDueCountChange(list.length);
     };
     setLoadingFsrs(true);
     try {
-      const [qRes, rRes] = await Promise.all([
-        apiPost<{ cards: SrsCard[] }>('review_queue', { course, limit: 100, ...study.drillOptions() }, receiveCards),
-        apiPost<MistakeRadarResponse>('mistake_radar', { course }, receiveRadar),
-      ]);
-      receiveCards(qRes);
-      receiveRadar(rRes);
-    } catch (err) {
-      if (current()) toast.error(err instanceof Error ? err.message : String(err));
+      receiveCards(await apiPost<{ cards: SrsCard[] }>(
+        'review_queue', planId ? { course, focus_card_id: planId } : { course, limit: 100, ...study.drillOptions() }, receiveCards,
+      ));
+    } catch {
+      if (current()) {
+        cardStore.set([]);
+        setQueueFailed(true);
+      }
     } finally {
       if (current()) setLoadingFsrs(false);
     }
-  }, [course, cardStore, onDueCountChange, setReviewNote, study, cardClock]);
+  }, [course, cardStore, onDueCountChange, study, resetReview, planId, reviewedPlanCard]);
 
   useEffect(() => {
-    loadPracticeStatus();
+    void loadPracticeStatus();
+    return () => { statusVersion.current++; };
   }, [loadPracticeStatus]);
 
   useEffect(() => {
-    if (subTab === 'fsrs' || subTab === 'cloze') {
-      loadFsrsAndRadar();
-    }
-  }, [subTab, loadFsrsAndRadar]);
+    if (subTab === 'drill') setShowRadar(false);
+    else void loadFsrs();
+  }, [subTab, loadFsrs]);
+
 
   useEffect(() => {
-    setCheckedPoints([]);
-  }, [state?.id, state?.step]);
+    if (subTab !== 'drill' || !state?.id || document.activeElement?.getAttribute('role') === 'tab') return;
+    if (step === 3) inputRef.current?.focus({ preventScroll: true });
+    if (step === 4) answerRef.current?.focus({ preventScroll: true });
+    const anchor = step === 5 ? gradeRef.current : step === 3 ? inputRef.current
+      : step === 4 ? answerRef.current : sheetRef.current;
+    if (!anchor) return;
+    const rect = anchor.getBoundingClientRect();
+    if (rect.top < 64 || rect.top > window.innerHeight - 125) {
+      anchor.scrollIntoView({ block: step === 3 || step === 4 ? 'center' : 'start' });
+    }
+  }, [step, state?.id, subTab]);
 
+  const writing = useRef(false);
+  const notifyProgress = () => {
+    setRadarRevision(n => n + 1);
+    onProgress?.();
+  };
   const callPractice = async (action: string, params: Record<string, unknown> = {}) => {
+    if (writing.current || busy) return;
+    writing.current = true;
     const version = courseVersion.current;
     setBusyPractice(true);
     try {
-      const filters = action === 'next' || action === 'practice' ? study.drillOptions() : {};
-      const res = await apiPost<PracticeState>(action, { course, lang, ...filters, ...params });
-      if (version !== courseVersion.current) return;
-      if ((action === 'next' && res.step === 1) || action === 'variant' || state?.id !== res.id || state?.options !== res.options) {
+      const filters = action === 'next' ? study.drillOptions() : {};
+      const payload = { course, lang, timezone: getLocalTimezone(), ...filters, ...params };
+      const res = action === 'grade' && gradePhoto
+        ? await onRunAsyncJob<PracticeState & { error?: string; code?: string }>(
+          'grade',
+          { ...payload, media_id: gradePhoto.id },
+          zh ? '正在转写手写作答并批改…' : 'Reading handwriting and grading…',
+        )
+        : await apiPost<PracticeState>(action, payload);
+      if (version !== courseVersion.current || !res) return;
+      if (typeof res.step !== 'number') {
+        const error = 'error' in res && typeof res.error === 'string' ? res.error : '';
+        toast.error(error || (zh ? '未完成批改，作答已保留。' : 'Could not grade. Your draft is still here.'));
+        return;
+      }
+      if ((action === 'next' && res.step === 1) || action === 'variant' ||
+          state?.id !== res.id || state?.options !== res.options) {
         enterQuestion(res);
       } else {
         setState(res);
       }
-      if (action === 'next' || action === 'variant') {
-        setIntuitionText('');
-        setAnswerText('');
-        setSelectedMastery(null);
-        setSelectedTag('');
-        setGradeNote('');
+      if (action === 'grade' || action === 'practice_reveal') {
+        clearDraft();
+        setUsedSource(false);
+        try { sessionStorage.removeItem(sourceKey); } catch { /* Storage is optional. */ }
       }
-      if (action === 'grade' && typeof res.score === 'number') {
-        playSound(res.score >= 60 ? 'checkPass' : 'checkMiss');
+      if (['grade', 'practice_reveal', 'confidence', 'tag'].includes(action)) notifyProgress();
+      if (action === 'grade' && res.graded_score != null) {
+        playSound(res.graded_score === 100 ? 'checkPass' : 'checkMiss');
       } else {
         playSound('pebble');
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (version === courseVersion.current) toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusyPractice(false);
+      writing.current = false;
+      if (version === courseVersion.current) setBusyPractice(false);
     }
   };
 
   const handleSubmitIntuition = () => {
-    if (!intuitionTextDraft.get().trim()) return;
-    callPractice('submit-intuition', { intuition: retest.toOriginal(intuitionTextDraft.get().trim()) });
+    const intuition = intuitionTextDraft.get().trim();
+    if (intuition) void callPractice('submit-intuition', { intuition: retest.toOriginal(intuition) });
   };
 
-  const handleGrade = async () => {
+  const isShuffledRetest = retest.displayToOriginal.some((v, i) => v !== i);
+  const handleGrade = () => {
+    const answer = answerTextDraft.get().trim();
+    if (!answer && (!gradePhoto || isShuffledRetest)) return;
     const payload: Record<string, unknown> = {
-      answer: retest.toOriginal(answerTextDraft.get().trim()),
-      timezone: getLocalTimezone(),
+      answer: retest.toOriginal(answer),
       duration_ms: drillClock.milliseconds(),
       used_hint: usedSource,
+      closed_book: closedBook,
     };
     if (confidence !== null) payload.confidence = confidence;
-    if (selectedMastery !== null) payload.mastery_level = selectedMastery;
     if (selectedTag) payload.mistake_tag = selectedTag;
     if (gradeNoteDraft.get().trim()) payload.note = gradeNoteDraft.get().trim();
-
-    if (gradePhoto) {
-      setBusyPractice(true);
-      try {
-        const res = await onRunAsyncJob<PracticeState & { error?: string }>(
-          'grade',
-          { course, lang, ...payload, media_id: gradePhoto.id },
-          lang === 'zh' ? '正在转录手写答卷并评分...' : 'Transcribing handwriting & grading...',
-        );
-        if (!res) return;
-        if (res.error) {
-          toast.error(res.error);
-          return;
-        }
-        setState(res);
-        setGradePhoto(null);
-        playSound(typeof res.score === 'number' && res.score >= 60 ? 'checkPass' : 'checkMiss');
-      } finally {
-        setBusyPractice(false);
-      }
-      return;
-    }
-
-    await callPractice('grade', payload);
+    void callPractice('grade', payload);
   };
 
   const handleGenerateFlashcards = async () => {
+    if (cardBusy) return;
+    const version = courseVersion.current;
     setGeneratingCards(true);
     try {
       const res = await apiPost<{ cards: SrsCard[] }>('flashcards', { course });
+      if (version !== courseVersion.current) return;
+      notifyProgress();
       playSound('crystal');
       toast.success(
         lang === 'zh'
           ? `已生成 ${res.cards.length} 张推理/迁移闪卡`
           : `Generated ${res.cards.length} flashcards`,
       );
-      await loadFsrsAndRadar();
+      await loadFsrs();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (version === courseVersion.current) toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setGeneratingCards(false);
     }
   };
 
   const currentCard = cards[0] ?? null;
+  const cardMedia = currentCard?.media ?? [];
+  const isVisionCard = currentCard?.card_type === 'vision';
+  const manualEvergreen = Boolean(currentCard?.manual_evergreen ?? currentCard?.evergreen);
+
+  function flipCard(reveal = false) {
+    if (cardBusy || flipped) return;
+    setPeeked(reveal);
+    setFlipped(true);
+    playSound('flip');
+  }
 
   const handleReviewCard = async (level: MasteryLevel) => {
-    if (!currentCard || submittingReview) return;
+    if (!currentCard || !flipped || cardBusy || writing.current || ((peeked || !closedBook) && level > 1)) return;
     const version = ++queueVersion.current;
+    writing.current = true;
     setSubmittingReview(true);
     setFlipped(false);
     try {
@@ -325,43 +417,54 @@ export function PracticeView({
         course,
         card_id: currentCard.id,
         mastery_level: level,
+        closed_book: closedBook && !peeked,
+        uncertain: level === 3,
+        peeked_answer: peeked,
         timezone: getLocalTimezone(),
         duration_ms: cardClock.milliseconds(),
       };
-      if (reviewConfidence !== null) payload.confidence = reviewConfidence;
+      if (reviewConfidence !== null && !peeked) payload.confidence = reviewConfidence;
       if (reviewTag) payload.mistake_tag = reviewTag;
       if (reviewNoteDraft.get().trim()) payload.note = reviewNoteDraft.get().trim();
-
-      const res = await optimisticUpdate<SrsCard[], { card: SrsCard }>(
+      type ReviewResult = { card: SrsCard; metrics?: { duration_ms?: number; confidence?: number | null; calibration_gap?: number | null } };
+      const res = await optimisticUpdate<SrsCard[], ReviewResult>(
         'fsrs', cardStore, list => list.filter(card => card.id !== currentCard.id),
-        () => apiPost<{ card: SrsCard }>('review', payload),
+        () => apiPost<ReviewResult>('review', payload),
       );
       if (version !== queueVersion.current) return;
-      cardClock.reset();
-      setReviewConfidence(null);
-      setLastReviewedInfo({ due_at: res.card.due_at, reps: res.card.reps });
-      playSound(level >= 3 ? 'checkPass' : 'checkMiss');
-      toast.success(
-        lang === 'zh'
-          ? `已记录评分 · 下次复习 ${formatDueRelative(res.card.due_at, lang)}`
-          : `Recorded · Next review ${formatDueRelative(res.card.due_at, lang)}`,
-      );
-      setReviewTag('');
-      setReviewNote('');
-      setFlipped(false);
-      await loadFsrsAndRadar();
+      notifyProgress();
+      resetReview();
+      setLastReviewedInfo({ due_at: res.card.due_at, metrics: res.metrics });
+      playSound(level >= 4 && reviewTag !== 'guessed' ? 'checkPass' : 'checkMiss');
+      if (planId) setReviewedPlanCard(true);
+      else await loadFsrs();
     } catch (err) {
       if (version !== queueVersion.current) return;
       setFlipped(true);
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
+      writing.current = false;
       setSubmittingReview(false);
     }
   };
 
   const hasOverlay = useOverlayGuard();
   useEffect(() => {
-    if (subTab !== 'fsrs' || !currentCard || loadingFsrs || submittingReview || lightbox) return;
+    if (lightbox || busy || cardBusy) return;
+    if (subTab === 'drill') {
+      if (step === 3 || step === 4 || !state || (!step && state.total_count <= 0)) return;
+      return bindShortcuts({
+        Space: () => {
+          if (hasOverlay()) return false;
+          if (checkpoint?.ready && onPlanNext) onPlanNext();
+          else void callPractice('next');
+        },
+      });
+    }
+    if (planId && reviewedPlanCard && onPlanNext) {
+      return bindShortcuts({ Space: () => hasOverlay() ? false : onPlanNext() });
+    }
+    if (subTab !== 'fsrs' || !currentCard) return;
     const rate = (level: MasteryLevel) => {
       if (hasOverlay() || !flipped) return false;
       void handleReviewCard(level);
@@ -369,1230 +472,658 @@ export function PracticeView({
     return bindShortcuts({
       Space: () => {
         if (hasOverlay() || flipped) return false;
-        playSound('flip');
-        setFlipped(true);
+        flipCard();
       },
-      '1': () => rate(1), '2': () => rate(2), '3': () => rate(3), '4': () => rate(4),
+      '0': () => rate(0), '1': () => rate(1), '2': () => rate(2), '3': () => rate(3), '4': () => rate(4), '5': () => rate(5),
     });
-  }, [subTab, currentCard, loadingFsrs, submittingReview, lightbox, flipped, hasOverlay, handleReviewCard]);
+  }, [subTab, currentCard, busy, cardBusy, lightbox, flipped, hasOverlay, handleReviewCard, step, state, checkpoint, onPlanNext, callPractice, planId, reviewedPlanCard]);
 
-  const maxTagCount = useMemo(() => {
-    const vals = Object.values(radar?.by_tag ?? {});
-    return Math.max(1, ...vals);
-  }, [radar]);
 
-  const maxChapterCount = useMemo(() => {
-    const vals = Object.values(radar?.by_chapter ?? {});
-    return Math.max(1, ...vals);
-  }, [radar]);
-
-  const weakColumns = useMemo<ColumnDef<MistakeRadarResponse['weak_points'][number], unknown>[]>(
-    () => [
-      {
-        accessorKey: 'title',
-        header: lang === 'zh' ? '考点 / 章节' : 'Concept / Chapter',
-        cell: ({ row }) => (
-          <div>
-            <div className="font-semibold text-[var(--ink)]">{row.original.title || row.original.chapter}</div>
-            <div className="text-[10px] text-[var(--mute)]">{row.original.chapter}</div>
-          </div>
-        ),
-      },
-      {
-        accessorKey: 'count',
-        header: lang === 'zh' ? '错次' : 'Misses',
-        cell: (info) => (
-          <span className="cc-badge-danger rounded-full px-2 py-0.5 font-mono text-[10px] font-bold">
-            {String(info.getValue())}
-          </span>
-        ),
-      },
-      {
-        id: 'actions',
-        header: lang === 'zh' ? '操作' : 'Action',
-        enableSorting: false,
-        cell: ({ row }) => (
-          <div className="flex items-center gap-1">
-            {row.original.concept_id !== null ? (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onJumpToConcept(row.original.concept_id!);
-                }}
-                className="rounded-lg bg-[var(--tint)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)] cursor-pointer"
-              >
-                {lang === 'zh' ? '精讲' : 'Tutor'}
-              </button>
-            ) : null}
-            {onRunLens ? (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onRunLens('explain_twice', {
-                    conceptId: row.original.concept_id,
-                    topic: row.original.title || row.original.chapter,
-                  });
-                }}
-                className="rounded-lg border border-[var(--line)] px-2 py-0.5 text-[10px] text-[var(--ink)] cursor-pointer"
-              >
-                {lang === 'zh' ? '透镜' : 'Lens'}
-              </button>
-            ) : null}
-          </div>
-        ),
-      },
-    ],
-    [lang, onJumpToConcept, onRunLens],
-  );
-
-  const clozeDeck = useMemo(() => buildClozeDeck(cards, '', 40), [cards]);
+  const clozeDeck = useMemo(() => subTab === 'cloze' ? buildClozeDeck(cards, '', 40) : [], [cards, subTab]);
   const currentCloze = clozeDeck[clozeIdx % Math.max(1, clozeDeck.length)] ?? null;
-  const scoringPoints = useMemo(
-    () => (step >= 5 && !state?.options && state?.answer ? splitScoringPoints(state.answer) : []),
-    [step, state?.options, state?.answer],
-  );
-  const checklistResult = useMemo(
-    () => scoreChecklist(scoringPoints, checkedPoints, 100),
-    [scoringPoints, checkedPoints],
-  );
-  const weightedChecklist = useMemo(
-    () => computeWeightedChecklist(scoringPoints, checkedPoints, state?.rubric),
-    [scoringPoints, checkedPoints, state?.rubric],
-  );
-  const isShuffledRetest = retest.displayToOriginal.some((v, i) => v !== i);
 
   const handleToggleCardEvergreen = async (card: SrsCard) => {
+    if (cardBusy) return;
     setEvergreenBusy(true);
     try {
-      const next = !card.evergreen;
+      const next = !manualEvergreen;
       await study.setEvergreen(course, { card_id: card.id }, next);
-      cardStore.set(cardStore.get().map((c) => (c.id === card.id ? { ...c, evergreen: next } : c)));
+      cardStore.set(cardStore.get().map(c => c.id === card.id
+        ? { ...c, manual_evergreen: next, evergreen: c.post_exam || next } : c));
       playSound('snap');
-      toast.success(next ? (lang === 'zh' ? '已设为常青（保留率 0.80）' : 'Marked evergreen') : lang === 'zh' ? '已取消常青星标' : 'Unmarked evergreen');
+      await loadFsrs();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
       setEvergreenBusy(false);
     }
   };
-  const cardMedia = currentCard?.media ?? [];
-  const isVisionCard = currentCard?.card_type === 'vision';
-  const frontMedia = isVisionCard ? cardMedia.slice(0, 1) : [];
-  const backMedia = isVisionCard ? cardMedia.slice(1) : cardMedia;
 
-  return (
-    <div className="mx-auto max-w-[1380px] px-3 pb-12 pt-20 max-xl:pt-28 sm:px-6 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div
-          role="tablist"
-          className="inline-flex items-center rounded-2xl border border-[var(--line)] bg-[var(--side)]/70 p-1"
-        >
-          <button
-            type="button"
-            role="tab"
-            data-testid="practice-tab-drill"
-            aria-selected={subTab === 'drill'}
-            onClick={() => setSubTab('drill')}
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer',
-              subTab === 'drill'
-                ? 'bg-[var(--card)] text-[var(--accent)] font-semibold shadow-xs'
-                : 'text-[var(--mute)] hover:text-[var(--ink)]',
-            )}
-          >
-            <Sparkles className="size-3.5" />
-            <span>{lang === 'zh' ? '六步刷题' : '6-Step Practice'}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            data-testid="practice-tab-fsrs"
-            aria-selected={subTab === 'fsrs'}
-            onClick={() => setSubTab('fsrs')}
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer',
-              subTab === 'fsrs'
-                ? 'bg-[var(--card)] text-[var(--accent)] font-semibold shadow-xs'
-                : 'text-[var(--mute)] hover:text-[var(--ink)]',
-            )}
-          >
-            <Brain className="size-3.5" />
-            <span>{lang === 'zh' ? '今日 FSRS 复习 & 错因雷达' : 'FSRS Review & Radar'}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            data-testid="practice-tab-cloze"
-            aria-selected={subTab === 'cloze'}
-            onClick={() => setSubTab('cloze')}
-            className={cn(
-              'inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs sm:text-sm font-medium transition-colors cursor-pointer',
-              subTab === 'cloze'
-                ? 'bg-[var(--card)] text-[var(--accent)] font-semibold shadow-xs'
-                : 'text-[var(--mute)] hover:text-[var(--ink)]',
-            )}
-          >
-            <Zap className="size-3.5" />
-            <span>{lang === 'zh' ? '48h 挖空速背' : '48h Cloze'}</span>
+  const split = subTab === 'drill' && sourceOpen && Boolean(state?.page_id);
+  const questionMedia = state?.inline_media?.filter(m => m.kind === 'question') ?? [];
+
+  const canNext = step === 1 || step === 2 || step === 5 || step === 6;
+
+  const cardTitle = currentCard?.card_type === 'reasoning' ? zh ? '推理' : 'Reasoning'
+    : currentCard?.card_type === 'transfer' ? zh ? '迁移' : 'Transfer'
+    : currentCard?.card_type === 'question' ? zh ? '习题' : 'Question'
+    : currentCard?.card_type === 'check' ? zh ? '自检' : 'Check'
+    : isVisionCard ? zh ? '识图' : 'Image' : currentCard?.card_type;
+
+  const planButton = checkpoint?.ready && onPlanNext ? (
+    <button type="button" className="study-primary" data-testid="practice-plan-next" aria-keyshortcuts="Space" onClick={onPlanNext} disabled={busy}>
+      {planBusy ? <Loader2 size={16} className="animate-spin" aria-hidden /> : null}
+      {checkpoint.remaining > 0 ? zh ? '继续包内下一题' : 'Next in plan'
+        : zh ? '完成计划，回首页' : 'Finish and return home'}
+      <ArrowRight size={16} />
+    </button>
+  ) : null;
+
+  function renderDrill() {
+    if (!state && loadingPractice) {
+      return <div className="study-loading" role="status">{zh ? '正在读取进度…' : 'Loading progress…'}</div>;
+    }
+    if (!state) {
+      return (
+        <div className="study-empty">
+          <h2>{zh ? '暂时无法读取进度' : 'Could not load your progress'}</h2>
+          <button type="button" className="study-secondary" onClick={() => void loadPracticeStatus()}>
+            <RefreshCw size={15} />{zh ? '重试' : 'Try again'}
           </button>
         </div>
-
-        {subTab === 'drill' && state?.page_id ? (
-          <button
-            type="button"
-            onClick={openSource}
-            className="lg:hidden inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] cursor-pointer"
-          >
-            <FileText className="size-3.5 text-[var(--accent)]" />
-            <span>{lang === 'zh' ? '查看题目原页' : 'Source Page'}</span>
-          </button>
-        ) : null}
-      </div>
-
-      {/* Sub-Tab 1: 6-Step Practice */}
-      {subTab === 'drill' ? (
-        <div
-          className={cn(
-            'grid gap-4 items-start',
-            sourceOpen ? 'lg:grid-cols-[minmax(300px,0.85fr)_minmax(0,1.35fr)]' : 'grid-cols-1',
-          )}
-        >
-          {sourceOpen ? (
-            <div className="hidden lg:block sticky top-20 h-[calc(100vh-140px)]">
-              <SourcePane
-                course={course}
-                pageId={state?.page_id ?? null}
-                highlightCite={state?.cite || null}
-                onClose={() => setSourceOpen(false)}
-                onRunAsyncJob={onRunAsyncJob}
-                onOpenSettings={onOpenSettings}
-                lang={lang}
-                className="h-full"
-              />
-            </div>
-          ) : null}
-
-          <section className="surface-card rounded-2xl overflow-hidden cc-reading-prose">
-            <div className="flex items-center justify-between gap-2 border-b border-[var(--line)] bg-[var(--side)]/40 px-4 py-2.5 overflow-x-auto">
-              <div className="flex items-center gap-1.5">
-                {!sourceOpen ? (
-                  <button
-                    type="button"
-                    onClick={openSource}
-                    className="hidden lg:inline-flex size-7 items-center justify-center rounded-lg border border-[var(--line)] text-[var(--mute)] hover:text-[var(--accent)] mr-1 cursor-pointer"
-                    title={lang === 'zh' ? '显示原页预览' : 'Show source pane'}
-                  >
-                    <PanelLeftOpen className="size-3.5" />
-                  </button>
-                ) : null}
-                {PRACTICE_STEPS.map((s) => (
-                  <span
-                    key={s.step}
-                    className={cn(
-                      'inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-xs whitespace-nowrap',
-                      step === s.step
-                        ? 'cc-badge-accent font-semibold'
-                        : step > s.step
-                          ? 'bg-[var(--good-tint)] text-[var(--good)]'
-                          : 'text-[var(--mute)]',
-                    )}
-                  >
-                    <span className="font-mono text-[10px]">{s.step}</span>
-                    <span className="hidden sm:inline">{lang === 'zh' ? s.zh : s.en}</span>
-                  </span>
-                ))}
+      );
+    }
+    if (step === 0) {
+      const hasQuestions = state.total_count > 0;
+      return (
+        <article className="study-stack study-start">
+          <div className="study-row study-eyebrow">
+            <BookOpenCheck size={18} />
+            {zh ? `${state.total_count} 道原题` : `${state.total_count} questions`}
+          </div>
+          <h2>{hasQuestions ? zh ? '先读题，再一步步写出答案。' : 'Read, reason, then check your answer.'
+            : zh ? '这门课还没有练习题' : 'No practice questions yet'}</h2>
+          <p>
+            {hasQuestions ? zh ? '按复习优先级选题。先写思路，再对照标答逐行检查。'
+              : 'Start with a priority question. Write your approach before comparing your work line by line.'
+              : zh ? '导入题目后可在这里练习，也可以先试试到期闪卡。'
+                : 'Import questions to practice here, or review your cards.'}
+          </p>
+          {hasQuestions ? (
+            <>
+              <StudySteps labels={PRACTICE_STEPS} current={0} lang={lang} />
+              <div className="study-between">
+                <button type="button" data-testid="practice-start-btn" aria-keyshortcuts="Space" className="study-primary" disabled={busy} onClick={() => void callPractice('next')}>
+                  {zh ? '开始第一题' : 'Start practice'}<ArrowRight size={17} />
+                </button>
+                <span className="study-caption study-desktop-tip">{zh ? '按空格开始或继续' : 'Space to start or continue'}</span>
               </div>
-              {state && state.practice_remaining > 0 ? (
-                <span className="shrink-0 rounded-full bg-[var(--tint)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--accent)]">
-                  {lang === 'zh'
-                    ? `队列余 ${state.practice_remaining} 题`
-                    : `${state.practice_remaining} left`}
-                </span>
-              ) : null}
+            </>
+          ) : (
+            <div className="study-row">
+              <button type="button" className="study-secondary" onClick={() => setSubTab('fsrs')}>
+                <Layers size={16} />{zh ? '复习闪卡' : 'Review cards'}
+              </button>
             </div>
-
-            <div className="p-5 sm:p-6 space-y-5">
-              {loadingPractice ? (
-                <div className="flex items-center justify-center py-14 text-[var(--mute)]">
-                  <Loader2 className="size-5 animate-spin mr-2" />
-                  <span className="text-sm">{lang === 'zh' ? '载入题目中...' : 'Loading...'}</span>
-                </div>
-              ) : !state || step === 0 ? (
-                <div className="flex flex-col items-center justify-center py-14 text-center space-y-4">
-                  <div className="text-base font-semibold text-[var(--ink)]">
-                    {lang === 'zh' ? '准备好开始六步实战了吗？' : 'Ready to start a 6-step drill?'}
-                  </div>
-                  <button
-                    type="button"
-                    data-testid="practice-start-btn"
-                    disabled={busyPractice}
-                    onClick={() => callPractice('next')}
-                    className="inline-flex items-center gap-2 rounded-2xl bg-[var(--solid)] px-5 py-2.5 text-sm font-semibold text-[var(--solid-ink)] shadow-sm hover:brightness-110 cursor-pointer disabled:opacity-60"
-                  >
-                    <span>{lang === 'zh' ? '抽取第一题' : 'Start First Question'}</span>
-                    <ArrowRight className="size-4" />
-                  </button>
-                </div>
-              ) : (
-                <>
-                  <div className="space-y-2.5">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--mute)]">
-                      {state.chapter ? (
-                        <span className="rounded-full bg-[var(--side)] px-2.5 py-0.5 font-medium text-[var(--ink)]">
-                          {state.chapter}
-                        </span>
-                      ) : null}
-                      {state.label ? (
-                        <span className="rounded-full bg-[var(--warn-tint)] px-2.5 py-0.5 font-medium text-[var(--warn)]">
-                          {state.label}
-                        </span>
-                      ) : null}
-                      {state.cite ? (
-                        <button
-                          type="button"
-                          onClick={openSource}
-                          className="inline-flex items-center gap-1 rounded-full bg-[var(--tint)] px-2.5 py-0.5 font-medium text-[var(--accent)] cursor-pointer"
-                        >
-                          <FileText className="size-3" />
-                          <span>{state.cite}</span>
-                        </button>
-                      ) : null}
-                      {state.speedrun_available && solving ? (
-                        <button
-                          type="button"
-                          data-testid="practice-reveal-btn"
-                          disabled={busyPractice}
-                          onClick={() => callPractice('practice_reveal', { id: state.id, duration_ms: drillClock.milliseconds() })}
-                          className="inline-flex items-center gap-1 rounded-full bg-[var(--warn-tint)] px-2.5 py-1 font-medium text-[var(--warn)] cursor-pointer disabled:opacity-50"
-                        >
-                          <Zap className="size-3.5" />
-                          {lang === 'zh' ? '速通看解答（记为看过）' : 'Reveal solution (assisted)'}
-                        </button>
-                      ) : null}
-                      {usedSource && solving ? (
-                        <span>{lang === 'zh' ? '已参阅原页，本次不计闭卷通过' : 'Source consulted · assisted attempt'}</span>
-                      ) : null}
-                    </div>
-
-                    <div
-                      data-testid="practice-stem"
-                      className="rounded-2xl border border-[var(--line)] bg-[var(--paper)]/75 p-4"
-                    >
-                      <div className="cc-reading-column">
-                        <StreamMarkdown content={state.stem} lang={lang} />
-                      </div>
-                      {state.options ? (
-                        <div className="mt-3 border-t border-[var(--line)]/60 pt-2.5 space-y-2">
-                          {isShuffledRetest ? (
-                            <div
-                              data-testid="retest-shuffled-badge"
-                              className="inline-flex items-center gap-1 rounded-full border border-[var(--good)]/40 bg-[var(--good-tint)]/70 px-2.5 py-0.5 text-[10px] font-semibold text-[var(--good)]"
-                            >
-                              <ShieldCheck className="size-3" />
-                              <span>{lang === 'zh' ? '选项已防背位置洗牌' : 'Options shuffled to prevent rote position recall'}</span>
-                            </div>
-                          ) : null}
-                          <div className="text-sm text-[var(--mute)] whitespace-pre-wrap cc-reading-column">
-                            {retest.options}
-                          </div>
-                        </div>
-                      ) : null}
-                    </div>
-                  </div>
-
-                  {step >= 2 && state.keywords.length > 0 ? (
-                    <div className="space-y-1.5">
-                      <div className="text-xs font-semibold text-[var(--mute)]">
-                        {lang === 'zh' ? '关键词映射' : 'Keyword Mapping'}
-                      </div>
-                      <div className="flex flex-wrap gap-1.5">
-                        {state.keywords.map((kw, i) => (
-                          <span
-                            key={i}
-                            className="rounded-xl border border-[var(--line)] bg-[var(--side)] px-3 py-1 text-xs text-[var(--ink)]"
-                          >
-                            {kw}
-                          </span>
-                        ))}
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {step === 3 ? (
-                    <div className="space-y-2.5 rounded-2xl border border-[var(--accent)]/40 bg-[var(--tint)]/35 p-4">
-                      <div className="text-xs font-semibold text-[var(--accent)]">
-                        {lang === 'zh' ? '第 3 步 · 先写初始公式或关键设定' : 'Step 3 · Start with a formula or key assumption'}
-                      </div>
-                      <DraftSlot store={intuitionTextDraft}>{(intuitionText) => (
-                        <div className="flex flex-col sm:flex-row gap-2">
-                          <input
-                            type="text"
-                            data-testid="practice-intuition-input"
-                            value={intuitionText}
-                            onChange={(e) => setIntuitionText(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter') handleSubmitIntuition();
-                            }}
-                            placeholder={lang === 'zh' ? '例：结果会随边长线性增大...' : 'e.g., Increases with length...'}
-                            className="flex-1 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3.5 py-2 text-sm text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            data-testid="practice-intuition-submit"
-                            disabled={busyPractice || !intuitionText.trim()}
-                            onClick={handleSubmitIntuition}
-                            className="rounded-xl bg-[var(--solid)] px-4 py-2 text-sm font-semibold text-[var(--solid-ink)] cursor-pointer disabled:opacity-50"
-                          >
-                            {lang === 'zh' ? '提交预判' : 'Submit'}
-                          </button>
-                        </div>
-                      )}</DraftSlot>
-                    </div>
-                  ) : null}
-
-                  {step >= 4 && state.derivation.length > 0 ? (
-                    <div className="rounded-2xl border border-[var(--line)] bg-[var(--paper)]/65 p-4 space-y-2">
-                      <div className="flex items-center justify-between text-xs font-semibold text-[var(--accent)]">
-                        <span>{lang === 'zh' ? '锚点与逐步推导' : 'Anchor & Derivation'}</span>
-                        {state.anchor ? <span className="font-mono">{state.anchor}</span> : null}
-                      </div>
-                      <ul className="space-y-1.5 text-sm">
-                        {state.derivation.map((d, i) => (
-                          <li key={i} className="leading-relaxed">
-                            <StreamMarkdown content={d} lang={lang} />
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  ) : null}
-
-                  {step === 4 ? (
-                    <div className="rounded-2xl border border-[var(--line)] bg-[var(--card)] p-4 space-y-3.5">
-                      <div>
-                        <label className="mb-1.5 block text-xs font-semibold text-[var(--ink)]">
-                          {lang === 'zh' ? '输入你的作答' : 'Your Answer'}
-                        </label>
-                        <DraftSlot store={answerTextDraft}>{(answerText) => (
-                          <textarea
-                            data-testid="practice-answer-input"
-                            rows={2}
-                            value={answerText}
-                            onChange={(e) => setAnswerText(e.target.value)}
-                            placeholder={lang === 'zh' ? '输入答案或关键步骤...' : 'Enter your answer...'}
-                            className="w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3.5 py-2 text-sm text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
-                          />
-                        )}</DraftSlot>
-                      </div>
-
-                      <ConfidencePicker lang={lang} value={confidence} onChange={setConfidence} />
-
-                      <div>
-                        <div className="mb-1.5 text-xs font-medium text-[var(--mute)]">
-                          {lang === 'zh' ? '掌握度自评（可选，6 档）' : 'Mastery Level (Optional)'}
-                        </div>
-                        <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
-                          {MASTERY_LEVELS.map((m) => (
-                            <button
-                              key={m.level}
-                              type="button"
-                              onClick={() => setSelectedMastery((prev) => (prev === m.level ? null : m.level))}
-                              className={cn(
-                                'rounded-xl border px-2 py-1.5 text-xs font-medium transition-all cursor-pointer',
-                                selectedMastery === m.level
-                                  ? 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)] font-semibold'
-                                  : 'border-[var(--line)] bg-[var(--paper)] text-[var(--ink)] hover:border-[var(--line-strong)]',
-                              )}
-                            >
-                              {lang === 'zh' ? m.zh : m.en}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      <div>
-                        <div className="mb-1.5 text-xs font-medium text-[var(--mute)]">
-                          {lang === 'zh' ? '错因标签（可选，7 类）' : 'Mistake Tag (Optional)'}
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {MISTAKE_TAGS.map((t) => (
-                            <button
-                              key={t.tag}
-                              type="button"
-                              onClick={() => setSelectedTag((prev) => (prev === t.tag ? '' : t.tag))}
-                              className={cn(
-                                'rounded-full border px-2.5 py-1 text-xs transition-colors cursor-pointer',
-                                selectedTag === t.tag
-                                  ? 'border-[var(--warn)] bg-[var(--warn-tint)] text-[var(--warn)] font-semibold'
-                                  : 'border-[var(--line)] bg-[var(--paper)] text-[var(--mute)] hover:text-[var(--ink)]',
-                              )}
-                            >
-                              {lang === 'zh' ? t.zh : t.en}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-
-                      <div className="flex flex-wrap items-center gap-2">
-                        <DropzoneField
-                          compact
-                          accept={{ 'image/png': ['.png'], 'image/jpeg': ['.jpg', '.jpeg'] }}
-                          maxSize={6 * 1024 * 1024}
-                          disabled={uploadingPhoto}
-                          onFiles={async (files) => {
-                            if (!files[0]) return;
-                            setUploadingPhoto(true);
-                            try {
-                              const media = await uploadMedia(course, files[0]);
-                              setGradePhoto(media);
-                              if (retest.displayToOriginal.some((value, index) => index !== value)) {
-                                toast.info(lang === 'zh'
-                                  ? '本次选项已打乱。手写请写出选项内容，别只写字母，识别后可能误判。请在作答框补填本次选项字母。'
-                                  : 'Shuffled options. Write the option text in your photo, since letters alone may be misgraded. Also type the displayed letters.');
-                              }
-                              playSound('glint');
-                              toast.success(lang === 'zh' ? `已上传手写稿 #${media.id}` : `Uploaded #${media.id}`);
-                            } catch (err) {
-                              toast.error(err instanceof Error ? err.message : String(err));
-                            } finally {
-                              setUploadingPhoto(false);
-                            }
-                          }}
-                          onReject={(msg) => toast.error(msg)}
-                          className="flex-1 min-w-[200px]"
-                        >
-                          <div className="flex items-center gap-2 text-xs text-[var(--mute)]">
-                            {uploadingPhoto ? (
-                              <Loader2 className="size-3.5 animate-spin text-[var(--accent)]" />
-                            ) : (
-                              <ImagePlus className="size-3.5 text-[var(--accent)]" />
-                            )}
-                            <span>
-                              {gradePhoto
-                                ? lang === 'zh' ? `已附手写图 #${gradePhoto.id}（提交将先识别转录）` : `Photo #${gradePhoto.id} attached`
-                                : lang === 'zh' ? '可选：上传手写过程图 (PNG/JPEG)' : 'Optional: handwriting photo'}
-                            </span>
-                          </div>
-                        </DropzoneField>
-                        {gradePhoto ? (
-                          <button
-                            type="button"
-                            onClick={() => setGradePhoto(null)}
-                            className="rounded-lg border border-[var(--line)] px-2 py-1 text-[11px] text-[var(--danger)] cursor-pointer"
-                          >
-                            {lang === 'zh' ? '移除' : 'Clear'}
-                          </button>
-                        ) : null}
-                      </div>
-
-                      <div className="flex flex-col sm:flex-row gap-2">
-                        <DraftSlot store={gradeNoteDraft}>{(gradeNote) => (
-                          <input
-                            type="text"
-                            value={gradeNote}
-                            onChange={(e) => setGradeNote(e.target.value)}
-                            placeholder={lang === 'zh' ? '补充一条反思备注（可选）' : 'Optional reflection note'}
-                            className="flex-1 rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-xs text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
-                          />
-                        )}</DraftSlot>
-                        <button
-                          type="button"
-                          data-testid="practice-grade-btn"
-                          disabled={busyPractice}
-                          onClick={handleGrade}
-                          className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-[var(--solid)] px-5 py-2 text-sm font-semibold text-[var(--solid-ink)] hover:brightness-110 cursor-pointer disabled:opacity-50"
-                        >
-                          {busyPractice ? <Loader2 className="size-4 animate-spin" /> : null}
-                          <span>{lang === 'zh' ? '批改并回验' : 'Grade Answer'}</span>
-                        </button>
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {step >= 5 ? (
-                    <div
-                      data-testid="practice-grade-result"
-                      className="rounded-2xl border border-[var(--line)] bg-[var(--paper)]/75 p-4 space-y-3"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <CheckCircle2
-                            className={cn(
-                              'size-4',
-                              (state.graded_score ?? 0) >= 60 ? 'text-[var(--good)]' : 'text-[var(--danger)]',
-                            )}
-                          />
-                          <span className="text-sm font-semibold text-[var(--ink)]">
-                            {lang === 'zh' ? '参考答案：' : 'Reference Answer: '}
-                            <span className="font-mono text-[var(--accent)]">{retest.toDisplay(state.answer || '—')}</span>
-                          </span>
-                        </div>
-                        {state.graded_score !== null ? (
-                          <span className="rounded-full bg-[var(--tint)] px-2.5 py-0.5 font-mono text-xs font-bold text-[var(--accent)]">
-                            {state.graded_score}%
-                          </span>
-                        ) : null}
-                      </div>
-
-                      {state.transcript ? (
-                        <div className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs text-[var(--mute)]">
-                          <span className="font-semibold text-[var(--ink)] mr-1">OCR:</span>
-                          {state.transcript}
-                        </div>
-                      ) : null}
-
-                      {state.line_grades && state.line_grades.length > 0 ? (
-                        <div className="space-y-1.5">
-                          {state.line_grades.map((lg) => (
-                            <div
-                              key={lg.number}
-                              className={cn(
-                                'flex flex-wrap items-start gap-2 rounded-xl border border-l-[3px] px-2.5 py-2 text-xs',
-                                lg.mark === '✓'
-                                  ? 'border-[var(--good)]/25 border-l-[var(--good)] bg-[var(--good-tint)]/55 text-[var(--good)]'
-                                  : 'border-[var(--danger)]/25 border-l-[var(--danger)] bg-[var(--danger-tint)]/55 text-[var(--danger)]',
-                              )}
-                            >
-                              <span
-                                className={cn(
-                                  'inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-bold shrink-0',
-                                  lg.mark === '✓' ? 'cc-badge-good' : 'cc-badge-danger',
-                                )}
-                              >
-                                {lg.mark} L{String(lg.number).padStart(2, '0')}
-                              </span>
-                              <span className="text-[var(--ink)]">{retest.toDisplay(lg.text)}</span>
-                              {lg.reason ? <span className="ml-auto text-[11px] font-medium opacity-90">{retest.toDisplay(lg.reason)}</span> : null}
-                            </div>
-                          ))}
-                        </div>
-                      ) : null}
-
-                      {state.feedback.length > 0 ? (
-                        <ul className="space-y-1 text-sm">
-                          {state.feedback.map((f, i) => (
-                            <li key={i}>
-                              <InlineMediaText
-                                course={course}
-                                content={retest.toDisplay(f)}
-                                inlineMedia={i === 0 ? state.inline_media : undefined}
-                                onOpenImage={(src, alt, meta) => setLightbox({ src, alt, meta })}
-                                lang={lang}
-                              />
-                            </li>
-                          ))}
-                        </ul>
-                      ) : null}
-
-                      {scoringPoints.length >= 2 ? (
-                        <div
-                          data-testid="scoring-checklist-card"
-                          className="rounded-xl border border-[var(--accent)]/35 bg-[var(--card)] p-3.5 space-y-2.5 text-xs"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-bold text-[var(--ink)] inline-flex items-center gap-1.5">
-                              <ShieldCheck className="size-3.5 text-[var(--accent)]" />
-                              <span>{lang === 'zh' ? '防假会 · 采分点勾选自检' : 'Self-Check Scoring Points'}</span>
-                            </span>
-                            <span
-                              data-testid="scoring-checklist-badge"
-                              className={cn(
-                                'rounded-full px-2 py-0.5 font-mono text-[10px] font-bold cc-tabular',
-                                checklistResult.perfect
-                                  ? 'cc-badge-good'
-                                  : checklistResult.redCard
-                                    ? 'cc-badge-danger'
-                                    : 'cc-badge-warn',
-                              )}
-                            >
-                              {weightedChecklist.hasWeights
-                                ? lang === 'zh'
-                                  ? `${checklistResult.hits}/${scoringPoints.length} 项 · ${weightedChecklist.earnedWeight}/${weightedChecklist.totalWeight} 分 (${weightedChecklist.weightedPct}%)`
-                                  : `${checklistResult.hits}/${scoringPoints.length} items · ${weightedChecklist.earnedWeight}/${weightedChecklist.totalWeight} pts (${weightedChecklist.weightedPct}%)`
-                                : lang === 'zh'
-                                  ? `${checklistResult.hits}/${scoringPoints.length} 项 · 覆盖率 ${Math.round(checklistResult.rate * 100)}%`
-                                  : `${checklistResult.hits}/${scoringPoints.length} items · ${Math.round(checklistResult.rate * 100)}% coverage`}
-                            </span>
-                          </div>
-                          <div className="space-y-1.5">
-                            {scoringPoints.map((pt) => {
-                              const checked = checkedPoints.includes(pt.id);
-                              return (
-                                <label
-                                  key={pt.id}
-                                  className={cn(
-                                    'flex items-start gap-2 rounded-lg border px-2.5 py-1.5 cursor-pointer transition-colors',
-                                    checked
-                                      ? 'border-[var(--good)]/40 bg-[var(--good-tint)]/45'
-                                      : 'border-[var(--line)] bg-[var(--paper)]/70 hover:border-[var(--accent)]/50',
-                                  )}
-                                >
-                                  <input
-                                    type="checkbox"
-                                    checked={checked}
-                                    onChange={() =>
-                                      setCheckedPoints((prev) =>
-                                        prev.includes(pt.id)
-                                          ? prev.filter((id) => id !== pt.id)
-                                          : [...prev, pt.id],
-                                      )
-                                    }
-                                    className="mt-0.5"
-                                  />
-                                  <span className="flex-1 text-[var(--ink)] leading-snug">{pt.text}</span>
-                                  {pt.core ? (
-                                    <span className="cc-tier-t0 shrink-0 rounded-full px-1.5 py-0.2 text-[9px] font-semibold">
-                                      {lang === 'zh' ? '核心必答' : 'Core'}
-                                    </span>
-                                  ) : null}
-                                </label>
-                              );
-                            })}
-                          </div>
-                          {checklistResult.redCard ? (
-                            <p className="text-[11px] text-[var(--danger)]">
-                              {lang === 'zh'
-                                ? '漏掉核心采分点，建议标为不确定/回炉再练一次。'
-                                : 'Core scoring point missed — consider marking for retest.'}
-                            </p>
-                          ) : null}
-                        </div>
-                      ) : null}
-
-                      <TraceCapsule
-                        trace={state.trace}
-                        onJumpToConcept={onJumpToConcept}
-                        lang={lang}
-                      />
-
-                      {state.review ? (
-                        <div className="rounded-xl bg-[var(--side)]/70 px-3 py-2 text-xs text-[var(--ink)]">
-                          <StreamMarkdown content={state.review} lang={lang} />
-                        </div>
-                      ) : null}
-
-                      <div className="flex flex-wrap items-center gap-2 border-t border-[var(--line)]/60 pt-3">
-                        {state.tutor_mode !== 'speedrun' ? <button
-                          type="button"
-                          onClick={() => callPractice('confidence', { uncertain: !state.uncertain })}
-                          className={cn(
-                            'rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer',
-                            state.uncertain
-                              ? 'border-[var(--warn)] bg-[var(--warn-tint)] text-[var(--warn)]'
-                              : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)] hover:text-[var(--ink)]',
-                          )}
-                        >
-                          {state.uncertain
-                            ? lang === 'zh' ? '已标记：不确定/蒙对' : 'Marked Uncertain'
-                            : lang === 'zh' ? '标记为蒙对/不确定' : 'Mark Uncertain'}
-                        </button> : null}
-
-                        <select
-                          aria-label={lang === 'zh' ? '更改错因标签' : 'Update mistake tag'}
-                          value={state.srs?.mistake_tag || ''}
-                          onChange={(e) => {
-                            if (e.target.value) callPractice('tag', { tag: e.target.value });
-                          }}
-                          className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
-                        >
-                          <option value="">{lang === 'zh' ? '更改错因标签' : 'Change mistake tag'}</option>
-                          {MISTAKE_TAGS.map((t) => (
-                            <option key={t.tag} value={t.tag}>
-                              {lang === 'zh' ? t.zh : t.en}
-                            </option>
-                          ))}
-                        </select>
-
-                        <button
-                          type="button"
-                          onClick={() => callPractice('variant')}
-                          className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)] cursor-pointer"
-                        >
-                          <RefreshCw className="size-3.5" />
-                          <span>{lang === 'zh' ? '单条件变式' : 'Variant'}</span>
-                        </button>
-                      </div>
-                    </div>
-                  ) : null}
-
-                  {step === 6 && state.exam_sentence ? (
-                    <div className="rounded-2xl border border-[var(--good)]/40 bg-[var(--good-tint)]/60 p-4 text-sm text-[var(--ink)]">
-                      <div className="mb-1 text-xs font-semibold text-[var(--good)]">
-                        {lang === 'zh' ? '考场规范表述' : 'Exam Wording'}
-                      </div>
-                      <StreamMarkdown content={state.exam_sentence} lang={lang} />
-                    </div>
-                  ) : null}
-
-                  {(step === 1 || step === 2 || step === 5 || step === 6) && (
-                    <div className="flex justify-end">
-                      <button
-                        type="button"
-                        data-testid="practice-next-btn"
-                        disabled={busyPractice}
-                        onClick={() => callPractice('next')}
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--solid)] px-4 py-2 text-sm font-semibold text-[var(--solid-ink)] hover:brightness-110 cursor-pointer disabled:opacity-50"
-                      >
-                        {busyPractice ? <Loader2 className="size-4 animate-spin" /> : null}
-                        <span>
-                          {step === 6
-                            ? lang === 'zh' ? '下一题' : 'Next Question'
-                            : lang === 'zh' ? `下一步 (${step + 1}/6)` : `Next Step (${step + 1}/6)`}
-                        </span>
-                        <ArrowRight className="size-4" />
-                      </button>
-                    </div>
-                  )}
-                </>
+          )}
+        </article>
+      );
+    }
+    return (
+      <div className="study-stack">
+        <StudySteps labels={PRACTICE_STEPS} current={step} lang={lang} />
+        <article className="study-problem" data-testid="practice-stem">
+          <div className="study-between">
+            <div className="study-row">
+              <span className="study-eyebrow">{state.chapter}</span>
+              {state.label && <span className="study-caption">{state.label}</span>}
+              {isShuffledRetest && (
+                <span data-testid="retest-shuffled-badge" className="study-verified">
+                  <ArrowRightLeft size={14} />{zh ? '复测已重排选项' : 'Retest shuffled'}
+                </span>
               )}
             </div>
-          </section>
-        </div>
-      ) : subTab === 'cloze' ? (
-        /* Sub-Tab 3: 48h Cloze Speed Recall */
-        <section
-          data-testid="cloze-view"
-          className="mx-auto max-w-3xl surface-card rounded-2xl p-5 sm:p-6 space-y-5"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Zap className="size-4 text-[var(--warn)]" />
-              <h2 className="text-base font-bold text-[var(--ink)]">
-                {lang === 'zh' ? '48h 挖空速背模式' : '48h Cloze Speed Recall'}
-              </h2>
-              {clozeDeck.length > 0 ? (
-                <span className="cc-tier-t0 rounded-full px-2 py-0.5 font-mono text-[11px] font-semibold cc-tabular">
-                  {(clozeIdx % clozeDeck.length) + 1} / {clozeDeck.length}
-                </span>
-              ) : null}
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={generatingCards}
-                onClick={handleGenerateFlashcards}
-                className="inline-flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-xs font-medium text-[var(--accent)] cursor-pointer"
-              >
-                <Sparkles className="size-3.5" />
-                <span>{lang === 'zh' ? '补充闪卡' : 'Generate'}</span>
+            {state.cite && state.page_id && (
+              <button type="button" data-testid="practice-open-source" onClick={openSource} className="study-quiet" disabled={busy} title={state.cite}>
+                <FileText size={15} aria-hidden /><span className="study-citation">{state.cite.replace(/^\(|\)$/g, '')}</span>
+                {solving && !usedSource && closedBook && (zh ? '查看会记为参阅' : 'Assisted if opened')}
               </button>
-            </div>
+            )}
           </div>
-
-          {loadingFsrs ? (
-            <div className="flex items-center justify-center py-14 text-[var(--mute)]">
-              <Loader2 className="size-5 animate-spin mr-2" />
-              <span className="text-sm">{lang === 'zh' ? '生成挖空卡片中...' : 'Building cloze deck...'}</span>
-            </div>
-          ) : !currentCloze ? (
-            <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--line)] py-10 px-6 text-center space-y-3">
-              <EmptyIllustration src={EMPTY_ASSETS.desk} />
-              <div className="text-sm font-semibold text-[var(--ink)]">
-                {lang === 'zh' ? '暂无待挖空的闪卡，先一键生成本课闪卡吧' : 'No cards available for cloze recall yet'}
+          <div className="study-question-layout" data-media={Boolean(questionMedia.length)}>
+            <StreamMarkdown content={state.stem} className="study-question" lang={lang} />
+            {!!questionMedia.length && (
+              <div className="study-illustration">
+                <InlineMediaText
+                  content="" course={course} lang={lang} inlineMedia={questionMedia}
+                  onOpenImage={(src, alt, meta) => setLightbox({ src, alt, meta })}
+                />
               </div>
-            </div>
-          ) : (
-            <ClozeRecall
-              key={course + '/' + currentCloze.cardId + '/' + clozeIdx}
-              item={currentCloze}
-              lang={lang}
-              busy={submittingReview}
-              onSkip={() => setClozeIdx(i => i + 1)}
-              onReview={async input => {
-                if (submittingReview) return;
-                const version = courseVersion.current;
-                setSubmittingReview(true);
-                try {
-                  await apiPost('review', { course, ...input });
-                  if (version !== courseVersion.current) return;
-                  playSound(input.mastery_level >= 4 ? 'checkPass' : 'checkMiss');
-                  await loadFsrsAndRadar();
-                } catch (err) {
-                  toast.error(err instanceof Error ? err.message : String(err));
-                } finally {
-                  setSubmittingReview(false);
-                }
-              }}
-            />
+            )}
+          </div>
+          {state.options && (
+            <DraftSlot store={answerTextDraft}>
+              {value => (
+                <PracticeChoices
+                  options={retest.options} interactive={step === 4 && !busy}
+                  answer={value} onChange={setAnswerText} lang={lang}
+                  gradedKey={step >= 5 ? retest.toDisplay(state.answer) : undefined}
+                />
+              )}
+            </DraftSlot>
           )}
-        </section>
-      ) : (
-        /* Sub-Tab 2: FSRS Review Queue & Mistake Radar */
-        <div className="grid gap-5 lg:grid-cols-[minmax(0,1.2fr)_minmax(0,0.95fr)] items-start">
-          <section className="surface-card rounded-2xl p-5 sm:p-6 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div className="flex flex-wrap items-center gap-2">
-                <Layers className="size-4 text-[var(--accent)]" />
-                <h2 className="text-base font-bold text-[var(--ink)]">
-                  {lang === 'zh' ? '今日 FSRS 复习队列' : 'Due FSRS Queue'}
-                </h2>
-                <span className="rounded-full bg-[var(--tint)] px-2.5 py-0.5 font-mono text-xs font-semibold text-[var(--accent)] cc-tabular">
-                  <NumberFlow value={cards.length} />
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    study.filters.set((prev) => ({ ...prev, only_mistakes: !prev.only_mistakes }));
-                    void loadFsrsAndRadar();
-                  }}
-                  className={cn(
-                    'rounded-full border px-2.5 py-0.5 text-[10px] font-semibold cursor-pointer',
-                    drillFilters.only_mistakes
-                      ? 'cc-badge-danger border-transparent'
-                      : 'border-[var(--line)] text-[var(--mute)] hover:text-[var(--ink)]',
-                  )}
-                >
-                  {lang === 'zh' ? '仅红牌' : 'Red Only'}
-                </button>
-              </div>
-              <button
-                type="button"
-                data-testid="fsrs-generate-btn"
-                disabled={generatingCards}
-                onClick={handleGenerateFlashcards}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)] cursor-pointer disabled:opacity-50"
-              >
-                {generatingCards ? <Loader2 className="size-3.5 animate-spin" /> : <Sparkles className="size-3.5 text-[var(--accent)]" />}
-                <span>{lang === 'zh' ? '生成本课推理闪卡' : 'Generate Flashcards'}</span>
-              </button>
+          {step >= 2 && step <= 3 && state.keywords.length > 0 && (
+            <div className="study-keywords">
+              {state.keywords.map((kw, index) => <span key={index}>{kw}</span>)}
             </div>
-
-            {lastReviewedInfo ? (
-              <div
-                data-testid="fsrs-last-due"
-                className="rounded-xl border border-[var(--good)]/35 bg-[var(--good-tint)]/60 px-3.5 py-2 text-xs text-[var(--good)] flex items-center justify-between"
-              >
-                <span>
-                  {lang === 'zh'
-                    ? `上次评分已调度 · 新到期时间：${formatDueRelative(lastReviewedInfo.due_at, lang)}`
-                    : `Scheduled · Next due: ${formatDueRelative(lastReviewedInfo.due_at, lang)}`}
-                </span>
-                <span className="font-mono text-[11px]">{lastReviewedInfo.due_at.slice(0, 16).replace('T', ' ')} UTC</span>
-              </div>
-            ) : null}
-
-            {loadingFsrs ? (
-              <div className="flex items-center justify-center py-14 text-[var(--mute)]">
-                <Loader2 className="size-5 animate-spin mr-2" />
-                <span className="text-sm">{lang === 'zh' ? '载入复习队列...' : 'Loading queue...'}</span>
-              </div>
-            ) : !currentCard ? (
-              <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-[var(--line)] py-10 px-6 text-center space-y-3">
-                <EmptyIllustration src={EMPTY_ASSETS.redcardClear} />
-                <div className="text-sm font-semibold text-[var(--ink)]">
-                  {lang === 'zh' ? '今日到期卡已全部清空！' : 'No FSRS cards currently due'}
+          )}
+        </article>
+        {solving && (!closedBook || usedSource) && (
+          <span className="study-assistance" role="status">
+            <Eye size={15} />
+            {usedSource ? zh ? '已看原页，本题记为参阅' : 'Source viewed · assisted'
+              : zh ? '开卷练习，不计独立通过' : 'Open book · assisted'}
+          </span>
+        )}
+        {step === 3 && (
+          <div className="study-composer">
+            <label className="study-prompt" htmlFor="study-intuition">{zh ? '你会从哪里入手？' : 'Where would you start?'}</label>
+            <DraftSlot store={intuitionTextDraft}>
+              {value => (
+                <div className="study-row study-intuition">
+                  <input
+                    ref={inputRef}
+                    id="study-intuition"
+                    data-testid="practice-intuition-input"
+                    type="text"
+                    autoComplete="off"
+                    readOnly={busy}
+                    value={value}
+                    onChange={e => setIntuitionText(e.target.value)}
+                    onKeyDown={e => {
+                      if (submitKey(e, false)) {
+                        e.preventDefault();
+                        handleSubmitIntuition();
+                      }
+                    }}
+                    placeholder={zh ? '用一句话或原页起始公式预判' : 'One sentence or the original formula'}
+                  />
+                  <button type="button" className="study-primary" data-testid="practice-intuition-submit" disabled={busy || !value.trim()} onClick={handleSubmitIntuition}>
+                    {zh ? '进入推导' : 'Solve'} <kbd>↵</kbd>
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  disabled={generatingCards}
-                  onClick={handleGenerateFlashcards}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--solid)] px-4 py-2 text-xs font-semibold text-[var(--solid-ink)] cursor-pointer"
-                >
-                  <Sparkles className="size-3.5" />
-                  <span>{lang === 'zh' ? '生成本课推理闪卡' : 'Generate Reasoning Flashcards'}</span>
-                </button>
-              </div>
-            ) : (
-              <div
-                data-testid="fsrs-card"
-                className="rounded-2xl border border-[var(--line)] bg-[var(--paper)]/75 p-5 space-y-4 cc-reading-prose"
-              >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)]">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span
-                      className={cn(
-                        'rounded-full px-2.5 py-0.5 font-medium',
-                        isVisionCard
-                          ? 'bg-[var(--warn-tint)] text-[var(--warn)]'
-                          : 'bg-[var(--tint)] text-[var(--accent)]',
-                      )}
-                    >
-                      {currentCard.card_type}
-                    </span>
-                    {currentCard.tier ? (
-                      <span className={cn(
-                        'rounded-full px-2 py-0.5 text-[10px] font-semibold',
-                        currentCard.tier === 'T0' ? 'cc-tier-t0' : currentCard.tier === 'T1' ? 'cc-tier-t1' : 'cc-tier-t2',
-                      )}>
-                        {currentCard.tier}
-                        {typeof currentCard.desired_retention === 'number' ? ` · ${Math.round(currentCard.desired_retention * 100)}%` : ''}
-                      </span>
-                    ) : null}
-                    {currentCard.dispute_priority ? (
-                      <span className="cc-badge-danger rounded-full px-2 py-0.5 text-[10px] font-semibold">
-                        {lang === 'zh' ? '争议置顶' : 'Dispute Priority'}
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="flex items-center gap-2">
+              )}
+            </DraftSlot>
+          </div>
+        )}
+        {step === 4 && (
+          <div className="study-composer">
+            <label className="study-prompt" htmlFor="study-answer">
+              {state.derivation[0]?.replace(state.cite, '').trim() || (zh ? '写下推导与结论' : 'Show your work')}
+            </label>
+            <DraftSlot store={answerTextDraft}>
+              {value => (
+                <div className="study-answer-box">
+                  <textarea
+                    ref={answerRef}
+                    id="study-answer"
+                    data-testid="practice-answer-input"
+                    rows={3}
+                    spellCheck={false}
+                    value={value}
+                    readOnly={busyPractice || planBusy}
+                    onChange={e => setAnswerText(e.target.value)}
+                    placeholder={state.options
+                      ? zh ? '点选上方选项，或逐行写下依据，末行填答案字母' : 'Choose above or write your reasoning. Put the letters on the last line.'
+                      : zh ? '每行一步，把最终答案放在最后一行' : 'One step per line, with your answer at the end'}
+                    onKeyDown={e => {
+                      if (submitKey(e)) {
+                        e.preventDefault();
+                        handleGrade();
+                      }
+                    }}
+                  />
+                  <div className="study-between study-answer-footer">
+                    <HandwritingInput
+                      course={course} photo={gradePhoto} onPhoto={setGradePhoto}
+                      busy={uploadingPhoto} onBusy={setUploadingPhoto} disabled={busyPractice || planBusy}
+                      shuffled={isShuffledRetest} lang={lang}
+                    />
                     <button
                       type="button"
-                      disabled={evergreenBusy}
-                      onClick={() => handleToggleCardEvergreen(currentCard)}
-                      title={lang === 'zh' ? '常青星标（长期 0.80 保留率）' : 'Evergreen star'}
-                      className={cn(
-                        'inline-flex items-center gap-0.5 rounded-full border px-2 py-0.5 text-[10px] font-semibold cursor-pointer',
-                        currentCard.evergreen
-                          ? 'cc-tier-t0'
-                          : 'border-[var(--line)] text-[var(--mute)] hover:text-[var(--ink)]',
-                      )}
+                      className="study-primary"
+                      data-testid="practice-grade-btn"
+                      aria-keyshortcuts="Control+Enter Meta+Enter"
+                      disabled={busy || (!value.trim() && (!gradePhoto || isShuffledRetest))}
+                      onClick={handleGrade}
                     >
-                      <Star className={cn('size-2.5', currentCard.evergreen && 'fill-current')} />
-                      <span>{lang === 'zh' ? '常青' : 'Evergreen'}</span>
+                      {busyPractice && <Loader2 className="animate-spin" size={16} />}
+                      {zh ? '提交批改' : 'Check answer'}
+                      <kbd>{/Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl'} ↵</kbd>
                     </button>
-                    <span className="font-mono cc-tabular">
-                      #{currentCard.id} · reps {currentCard.reps}
-                    </span>
                   </div>
                 </div>
+              )}
+            </DraftSlot>
+            <div className="study-between study-options-row">
+              <ConfidencePicker lang={lang} value={confidence} onChange={setConfidence} />
+              <ReviewNotes lang={lang} tag={selectedTag} note={gradeNoteDraft} setTag={setSelectedTag} setNote={setGradeNote} />
+            </div>
+          </div>
+        )}
+        {step >= 5 && (
+          <section data-testid="practice-grade-result" className="study-stack study-grade" ref={gradeRef}>
+            <PracticeGrade
+              key={state.id}
+              state={state}
+              course={course}
+              lang={lang}
+              retest={retest}
+              busy={busyPractice || planBusy}
+              onGradeChange={callPractice}
+              onJumpToConcept={onJumpToConcept}
+              onImage={(src, alt, meta) => setLightbox({ src, alt, meta })}
+            />
+          </section>
+        )}
+        <div className="study-between study-flow-actions">
+          <div className="study-row">
+            {step === 1 && (
+              <p className="study-caption">{zh ? '先找出已知条件与问题。' : 'Identify the givens and the goal.'}</p>
+            )}
+            {step === 2 && !checkpoint?.ready && (
+              <p className="study-caption">{zh ? '这些信息对应哪些知识点？' : 'What do the keywords suggest?'}</p>
+            )}
+            {state.speedrun_available && solving && (
+              <button
+                type="button"
+                className="study-quiet"
+                data-testid="practice-reveal-btn"
+                disabled={busy}
+                onClick={() => void callPractice('practice_reveal', { id: state.id, duration_ms: drillClock.milliseconds() })}
+              >
+                <Zap size={15} />{zh ? '考前速通 · 看答案，记为参阅' : 'Speedrun · reveal (assisted)'}
+              </button>
+            )}
+            {step >= 5 && !state.label.includes('AI-adapted') && (
+              <button type="button" className="study-quiet" disabled={busy} onClick={() => void callPractice('variant')}>
+                <ArrowRightLeft size={15} />{zh ? '练一道变式' : 'Try a variation'}
+              </button>
+            )}
+          </div>
+          <div className="study-row">
+            {canNext && (
+              <button
+                type="button"
+                data-testid="practice-next-btn"
+                aria-keyshortcuts={!planButton ? 'Space' : undefined}
+                className={planButton ? 'study-secondary' : 'study-primary'}
+                onClick={() => void callPractice('next')}
+                disabled={busy}
+              >
+                {step === 1 && checkpoint?.firstStepOnly ? zh ? '确认已知条件 (2/6)' : 'Confirm givens (2/6)'
+                  : step === 6 ? zh ? '下一题' : 'Next question'
+                  : zh ? `${PRACTICE_STEPS[step].zh} (${step + 1}/6)` : `${PRACTICE_STEPS[step].en} (${step + 1}/6)`}
+                <ArrowRight size={16} />
+              </button>
+            )}
+            {planButton}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
-                {/* Vision card question image on front */}
-                {frontMedia.length > 0 ? (
-                  <div className="grid gap-2">
-                    {frontMedia.map((m) => (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() =>
-                          setLightbox({
-                            src: getMediaUrl(course, m.id),
-                            alt: `Card #${currentCard.id} image #${m.id}`,
-                            meta: `${m.width} × ${m.height} · ${m.mime}`,
-                          })
-                        }
-                        className="overflow-hidden rounded-xl border border-[var(--line)] bg-black/[0.03] cursor-zoom-in"
-                      >
-                        <img
-                          decoding="async"
-                          loading="lazy"
-                          src={getMediaUrl(course, m.id)}
-                          alt="Flashcard question"
-                          className="max-h-60 w-full object-contain"
-                        />
-                      </button>
-                    ))}
-                  </div>
-                ) : null}
+  function renderMedia(media: MediaItem[], front: boolean) {
+    if (!media.length) return null;
+    const alt = front ? zh ? '闪卡题图' : 'Card image' : zh ? '参考图片' : 'Reference image';
+    return (
+      <div className="study-card-media">
+        {media.map(item => (
+          <button
+            type="button"
+            key={item.id}
+            onClick={() => setLightbox({
+              src: getMediaUrl(course, item.id), alt, meta: `${item.width} × ${item.height} · ${item.mime}`,
+            })}
+          >
+            <img loading="lazy" decoding="async" src={getMediaUrl(course, item.id)} alt={alt} />
+          </button>
+        ))}
+      </div>
+    );
+  }
 
-                <div data-testid="fsrs-card-front" className="min-h-[84px]">
-                  <StreamMarkdown content={currentCard.front} lang={lang} />
-                </div>
-
-                {!flipped ? (
-                  <div className="space-y-3 pt-2">
-                    <ConfidencePicker lang={lang} value={reviewConfidence} onChange={setReviewConfidence} />
+  function renderCards() {
+    const count = subTab === 'cloze' ? clozeDeck.length : cards.length;
+    return (
+      <section className="study-stack" data-testid={subTab === 'cloze' ? 'cloze-view' : undefined}>
+        <header className="study-between study-cards-header">
+          <div className="study-row">
+            <span className="study-eyebrow">
+              {planId ? zh ? '计划闪卡' : 'Scheduled task' : <><NumberFlow value={count} /> {zh ? '张待复习' : 'due'}</>}
+            </span>
+            {lastReviewedInfo && (
+              <div data-testid="fsrs-last-due" role="status" className="study-caption study-row">
+                <CheckCircle2 size={14} className="text-[var(--good)]" />
+                {zh ? '上一张' : 'Previous card'} · {formatDueRelative(lastReviewedInfo.due_at, lang)}
+                <Timing data={lastReviewedInfo.metrics} lang={lang} />
+              </div>
+            )}
+          </div>
+          {!planId && <div className="study-row">
+            <button
+              type="button"
+              className="study-quiet"
+              disabled={cardBusy}
+              aria-pressed={Boolean(drillFilters.only_mistakes)}
+              onClick={() => {
+                study.filters.set(prev => ({ ...prev, only_mistakes: !prev.only_mistakes }));
+                void loadFsrs();
+              }}
+            >
+              <Tag size={15} />{zh ? '只看错题' : 'Missed only'}
+            </button>
+            <button
+              type="button"
+              data-testid="fsrs-generate-btn"
+              className="study-secondary"
+              disabled={cardBusy}
+              onClick={handleGenerateFlashcards}
+            >
+              {generatingCards ? <Loader2 className="animate-spin" size={15} /> : <Sparkles size={15} />}
+              {zh ? '生成闪卡' : 'Make cards'}
+            </button>
+          </div>}
+        </header>
+        {planId && reviewedPlanCard ? (
+          <div className="study-empty" role="status">
+            <CheckCircle2 size={34} className="text-[var(--good)]" />
+            <h2>{zh ? '已记录本次回忆' : 'Review saved'}</h2>
+            <button type="button" className="study-primary" data-testid="card-plan-next" disabled={cardBusy} onClick={onPlanNext}>
+              {cardPlan?.remaining ? zh ? '继续下一项' : 'Next task' : zh ? '结束本组' : 'Finish set'}<ArrowRight size={16} />
+            </button>
+          </div>
+        ) : queueFailed ? (
+          <div className="study-empty" role="alert">
+            <h2>{zh ? '无法读取复习卡片' : 'Could not load cards'}</h2>
+            <button className="study-secondary" type="button" onClick={() => void loadFsrs()}>{zh ? '重试' : 'Retry'}</button>
+          </div>
+        ) : cardBusy && !count ? (
+          <div className="study-loading" role="status">
+            <Loader2 size={16} className="animate-spin" />{zh ? '正在更新队列…' : 'Updating queue…'}
+          </div>
+        ) : !currentCard || (subTab === 'cloze' && !currentCloze) ? (
+          <div className="study-empty" role="status">
+            <EmptyIllustration src={EMPTY_ASSETS.redcardClear} />
+            <h2>
+              {subTab === 'cloze' ? zh ? '暂无适合挖空的到期卡片' : 'No due cards available for cloze'
+                : drillFilters.only_mistakes || drillFilters.min_stars
+                  ? zh ? '当前筛选下没有到期卡片' : 'No due cards match these filters'
+                  : zh ? '到期卡片已清空' : 'All caught up'}
+            </h2>
+            <p className="study-caption">
+              {zh ? '可以生成新卡，或回到分步练习。' : 'Generate new cards or return to practice.'}
+            </p>
+            <button type="button" className="study-secondary" onClick={() => setSubTab('drill')}>
+              {zh ? '回到练习' : 'Practice'} <ArrowRight size={16} />
+            </button>
+          </div>
+        ) : subTab === 'cloze' && currentCloze ? (
+          <ClozeRecall
+            key={course + '/' + currentCloze.cardId + '/' + clozeIdx}
+            item={currentCloze}
+            lang={lang}
+            busy={cardBusy}
+            closedBook={closedBook}
+            onSkip={() => setClozeIdx(i => i + 1)}
+            onReview={async input => {
+              if (cardBusy || writing.current) return;
+              const version = courseVersion.current;
+              setSubmittingReview(true);
+              writing.current = true;
+              try {
+                const res = await apiPost<{ card: SrsCard }>('review', { course, ...input });
+                if (version !== courseVersion.current) return;
+                cardStore.set(cardStore.get().filter(card => card.id !== input.card_id));
+                resetReview();
+                setLastReviewedInfo({ due_at: res.card.due_at });
+                setClozeIdx(0);
+                notifyProgress();
+                playSound(input.mastery_level >= 4 ? 'checkPass' : 'checkMiss');
+                await loadFsrs();
+              } catch (err) {
+                if (version === courseVersion.current) toast.error(err instanceof Error ? err.message : String(err));
+              } finally {
+                writing.current = false;
+                setSubmittingReview(false);
+              }
+            }}
+          />
+        ) : (
+          <article data-testid="fsrs-card" className="study-stack" key={currentCard.id}>
+            <div className="study-between">
+              <div className="study-row study-caption">
+                <span>{cardTitle}</span>
+                {currentCard.tier && <span>{currentCard.tier}</span>}
+                <span>· {zh ? `已复习 ${currentCard.reps} 次` : `${currentCard.reps} reviews`}</span>
+                {currentCard.post_exam && <span>{zh ? '考后常青' : 'After exam'}</span>}
+                {typeof currentCard.desired_retention === 'number' && (
+                  <span>· {zh ? '目标留存' : 'Target'} {Math.round(currentCard.desired_retention * 100)}%</span>
+                )}
+                {currentCard.dispute_priority && <span className="study-assistance">{zh ? '争议优先' : 'Dispute priority'}</span>}
+              </div>
+              <button
+                type="button"
+                aria-pressed={manualEvergreen}
+                disabled={cardBusy}
+                className="study-quiet"
+                onClick={() => void handleToggleCardEvergreen(currentCard)}
+              >
+                <Star size={15} fill={manualEvergreen ? 'currentColor' : 'none'} />
+                {zh ? '常青星标' : 'Evergreen'}
+              </button>
+            </div>
+            {isVisionCard && renderMedia(cardMedia.slice(0, 1), true)}
+            <div data-testid="fsrs-card-front">
+              <StreamMarkdown content={currentCard.front} lang={lang} className="study-question" />
+            </div>
+            {!flipped ? (
+              <div className="study-composer">
+                <div className="study-answer-box">
+                  <DraftSlot store={reviewAnswer}>
+                    {value => (
+                      <textarea
+                        rows={2}
+                        value={value}
+                        placeholder={zh ? '先回忆。可写下答案作对照，评分后清空。' : 'Recall first. Type an optional answer to compare. It clears after rating.'}
+                        aria-label={zh ? '我的作答（可选）' : 'My answer (optional)'}
+                        readOnly={cardBusy}
+                        spellCheck={false}
+                        onChange={event => setReviewAnswer(event.target.value)}
+                        onKeyDown={event => {
+                          if (submitKey(event)) {
+                            event.preventDefault();
+                            flipCard();
+                          }
+                        }}
+                      />
+                    )}
+                  </DraftSlot>
+                  <div className="study-between study-answer-footer">
+                    <button type="button" className="study-quiet" disabled={cardBusy} onClick={() => flipCard(true)}>
+                      <Eye size={15} />{zh ? '忘记了，直接看答案' : 'Forgot · reveal'}
+                    </button>
                     <button
                       type="button"
                       data-testid="fsrs-flip-btn"
-                      onClick={() => {
-                        playSound('flip');
-                        setFlipped(true);
-                      }}
-                      className="flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--solid)] py-2.5 text-sm font-semibold text-[var(--solid-ink)] hover:brightness-110 transition-all cursor-pointer"
+                      aria-keyshortcuts="Space"
+                      className="study-primary"
+                      disabled={cardBusy}
+                      onClick={() => flipCard()}
                     >
-                      <RotateCw className="size-4" />
-                      <span>{lang === 'zh' ? '翻面核对答案与出处' : 'Flip to Reveal Back & Source'}</span>
+                      {zh ? '已作答，核对' : 'Check my answer'}<kbd>{zh ? '空格' : 'Space'}</kbd>
                     </button>
                   </div>
-                ) : (
-                  <motion.div
-                    initial={{ opacity: 0, y: 8, scale: 0.985 }}
-                    animate={{ opacity: 1, y: 0, scale: 1 }}
-                    transition={{ type: 'spring', stiffness: 360, damping: 30 }}
-                    data-testid="fsrs-card-back"
-                    className="space-y-4 border-t border-[var(--line)] pt-4"
-                  >
-                    <div className="rounded-xl bg-[var(--card)] p-4 border border-[var(--line)]/80 space-y-3">
+                </div>
+                <ConfidencePicker lang={lang} value={reviewConfidence} onChange={setReviewConfidence} />
+                {!closedBook && <p className="study-assistance">{zh ? '开卷复习按辅助回忆记录。' : 'Open-book review counts as assisted.'}</p>}
+              </div>
+            ) : (
+              <div className="study-stack" data-testid="fsrs-card-back">
+                <DraftSlot store={reviewAnswer}>
+                  {value => value.trim() ? (
+                    <StudyComparison response={value} reference={currentCard.back} lang={lang} />
+                  ) : (
+                    <div className="study-prose study-wording">
+                      <h2 className="study-eyebrow">{zh ? '参考答案' : 'Reference answer'}</h2>
                       <StreamMarkdown content={currentCard.back} lang={lang} />
-                      {backMedia.length > 0 ? (
-                        <div className="grid grid-cols-2 gap-2 pt-1">
-                          {backMedia.map((m) => (
-                            <button
-                              key={m.id}
-                              type="button"
-                              onClick={() =>
-                                setLightbox({
-                                  src: getMediaUrl(course, m.id),
-                                  alt: `Card #${currentCard.id} media #${m.id}`,
-                                  meta: `${m.width} × ${m.height} · ${m.mime}`,
-                                })
-                              }
-                              className="overflow-hidden rounded-xl border border-[var(--line)] bg-black/[0.03] cursor-zoom-in"
-                            >
-                              <img
-                                decoding="async"
-                                loading="lazy"
-                                src={getMediaUrl(course, m.id)}
-                                alt="Flashcard reference"
-                                className="max-h-40 w-full object-contain"
-                              />
-                            </button>
-                          ))}
-                        </div>
-                      ) : null}
-                      {currentCard.source_ref ? (
-                        <div className="inline-flex items-center gap-1 rounded-full bg-[var(--tint)] px-2.5 py-0.5 text-xs font-medium text-[var(--accent)]">
-                          <FileText className="size-3" />
-                          <span>{currentCard.source_ref}</span>
-                        </div>
-                      ) : null}
                     </div>
-
-                    <div className="space-y-2">
-                      <div className="flex flex-wrap gap-1.5">
-                        {MISTAKE_TAGS.map((t) => (
-                          <button
-                            key={t.tag}
-                            type="button"
-                            onClick={() => setReviewTag((prev) => (prev === t.tag ? '' : t.tag))}
-                            className={cn(
-                              'rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer',
-                              reviewTag === t.tag
-                                ? 'border-[var(--warn)] bg-[var(--warn-tint)] text-[var(--warn)] font-semibold'
-                                : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)]',
-                            )}
-                          >
-                            {lang === 'zh' ? t.zh : t.en}
-                          </button>
-                        ))}
-                      </div>
-                      <DraftSlot store={reviewNoteDraft}>{(reviewNote) => (
-                        <input
-                          type="text"
-                          value={reviewNote}
-                          onChange={(e) => setReviewNote(e.target.value)}
-                          placeholder={lang === 'zh' ? '记一条复习备注（可选）' : 'Optional review note'}
-                          className="w-full rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-xs text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
-                        />
-                      )}</DraftSlot>
-                    </div>
-
-                    <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
-                      {MASTERY_LEVELS.map((m) => (
-                        <button
-                          key={m.level}
-                          type="button"
-                          data-testid={`fsrs-rate-${m.level}`}
-                          disabled={submittingReview}
-                          onClick={() => handleReviewCard(m.level)}
-                          className={cn(
-                            'flex flex-col items-center justify-center rounded-xl border px-2 py-2 text-xs font-semibold transition-all cursor-pointer disabled:opacity-50',
-                            m.tone === 'danger' &&
-                              'border-[var(--danger)]/35 bg-[var(--danger-tint)]/60 text-[var(--danger)] hover:bg-[var(--danger-tint)]',
-                            m.tone === 'warn' &&
-                              'border-[var(--warn)]/35 bg-[var(--warn-tint)]/60 text-[var(--warn)] hover:bg-[var(--warn-tint)]',
-                            m.tone === 'accent' &&
-                              'border-[var(--accent)]/35 bg-[var(--tint)]/70 text-[var(--accent)] hover:bg-[var(--tint)]',
-                            m.tone === 'good' &&
-                              'border-[var(--good)]/35 bg-[var(--good-tint)]/70 text-[var(--good)] hover:bg-[var(--good-tint)]',
-                          )}
-                        >
-                          <span className="font-mono text-sm">{m.level}</span>
-                          <span className="text-[11px]">{lang === 'zh' ? m.shortZh : m.shortEn}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </motion.div>
+                  )}
+                </DraftSlot>
+                {renderMedia(isVisionCard ? cardMedia.slice(1) : cardMedia, false)}
+                <div className="study-between study-options-row">
+                  {currentCard.source_ref && (
+                    <span className="study-row study-caption">
+                      <FileText size={15} />{currentCard.source_ref}
+                    </span>
+                  )}
+                  <ReviewNotes lang={lang} tag={reviewTag} note={reviewNoteDraft} setTag={setReviewTag} setNote={setReviewNote} />
+                </div>
+                {(peeked || !closedBook) && (
+                  <span className="study-assistance" role="status">
+                    {zh ? '本次按参阅记录，选择「不会」或「做错」。' : 'Assisted recall. Choose None or Wrong.'}
+                  </span>
                 )}
+                <div className="study-ratings" role="group" aria-label={zh ? '自评掌握度' : 'Rate your recall'}>
+                  {MASTERY_LEVELS.map(row => (
+                    <button
+                      type="button"
+                      key={row.level}
+                      data-testid={`fsrs-rate-${row.level}`}
+                      data-tone={row.tone}
+                      aria-keyshortcuts={String(row.level)}
+                      onClick={() => void handleReviewCard(row.level)}
+                      disabled={cardBusy || ((peeked || !closedBook) && row.level > 1)}
+                    >
+                      <kbd>{row.level}</kbd>
+                      <span>{zh ? row.shortZh : row.shortEn}</span>
+                    </button>
+                  ))}
+                </div>
               </div>
             )}
-          </section>
+          </article>
+        )}
+      </section>
+    );
+  }
 
-          {/* Right: Mistake Radar */}
-          <section data-testid="mistake-radar" className="surface-card rounded-2xl p-5 sm:p-6 space-y-5">
-            <div className="flex items-center gap-2">
-              <Radar className="size-4 text-[var(--warn)]" />
-              <h2 className="text-base font-bold text-[var(--ink)]">
-                {lang === 'zh' ? '错因雷达与薄弱点' : 'Mistake Radar & Weak Points'}
-              </h2>
-            </div>
-
-            <div className="space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--mute)]">
-                <Tag className="size-3.5" />
-                <span>{lang === 'zh' ? '错因分布' : 'By Mistake Tag'}</span>
-              </div>
-              {Object.keys(radar?.by_tag ?? {}).length === 0 ? (
-                <p className="text-xs text-[var(--mute)]">
-                  {lang === 'zh' ? '暂无错因记录，完成刷题、截图收藏或 FSRS 评分后自动聚合。' : 'No mistake records yet.'}
-                </p>
-              ) : (
-                <div className="space-y-2">
-                  {Object.entries(radar?.by_tag ?? {})
-                    .sort((a, b) => b[1] - a[1])
-                    .map(([tag, count]) => (
-                      <div key={tag} className="space-y-1">
-                        <div className="flex items-center justify-between text-xs">
-                          <span className="text-[var(--ink)]">{mistakeTagLabel(tag, lang)}</span>
-                          <span className="font-mono text-[var(--mute)]">{count}</span>
-                        </div>
-                        <PrismProgressBar value={count} max={maxTagCount} tone="warn" />
-                      </div>
-                    ))}
-                </div>
-              )}
-            </div>
-
-            {Object.keys(radar?.by_chapter ?? {}).length > 0 ? (
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-[var(--mute)]">
-                  {lang === 'zh' ? '章节薄弱热力' : 'By Chapter'}
-                </div>
-                <div className="space-y-2">
-                  {Object.entries(radar?.by_chapter ?? {}).map(([ch, count]) => (
-                    <div key={ch} className="space-y-1">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="truncate text-[var(--ink)]">{ch}</span>
-                        <span className="font-mono text-[var(--mute)]">{count}</span>
-                      </div>
-                      <PrismProgressBar value={count} max={maxChapterCount} tone="danger" thin />
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-
-            {(radar?.weak_points?.length ?? 0) > 0 ? (
-              <div className="space-y-2">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--mute)]">
-                  <AlertTriangle className="size-3.5 text-[var(--danger)]" />
-                  <span>{lang === 'zh' ? '优先补漏考点档案' : 'Priority Weak Points'}</span>
-                </div>
-                <DataTable
-                  data={radar!.weak_points}
-                  columns={weakColumns}
-                  searchPlaceholder={lang === 'zh' ? '搜索薄弱考点...' : 'Filter weak points...'}
-                  emptyText={lang === 'zh' ? '暂无薄弱考点' : 'None'}
-                  showSearch={radar!.weak_points.length > 4}
-                />
-              </div>
-            ) : null}
-
-            {(radar?.recent_notes?.length ?? 0) > 0 ? (
-              <div className="space-y-2">
-                <div className="text-xs font-semibold text-[var(--mute)]">
-                  {lang === 'zh' ? '最近复习备注' : 'Recent Review Notes'}
-                </div>
-                <div className="max-h-48 overflow-y-auto space-y-1.5">
-                  {radar!.recent_notes.map((n, i) => (
-                    <div
-                      key={i}
-                      className="rounded-xl border border-[var(--line)] bg-[var(--paper)]/70 px-3 py-2 text-xs"
-                    >
-                      <div className="flex items-center justify-between text-[11px] text-[var(--mute)] mb-0.5">
-                        <span>{n.mistake_tag ? mistakeTagLabel(n.mistake_tag, lang) : 'Note'}</span>
-                        <span>{formatTimeMs(n.review_time_ms)}</span>
-                      </div>
-                      <div className="text-[var(--ink)]">{n.note}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ) : null}
-          </section>
+  return (
+    <div className="study-space study-practice" data-split={split}>
+      {split && (
+        <div className="study-source">
+          <SourcePane
+            course={course} pageId={state?.page_id ?? null} highlightCite={state?.cite || null}
+            onClose={() => setSourceOpen(false)} onRunAsyncJob={onRunAsyncJob} onOpenSettings={onOpenSettings}
+            lang={lang} className="h-full"
+          />
         </div>
       )}
+      <section className="study-practice-main">
+        <header className="study-between study-practice-header">
+          <div role="tablist" aria-label={zh ? '练习方式' : 'Practice mode'} className="study-tabs">
+            {tabs.map(({ id, Icon, ...tab }, index) => (
+              <button
+                type="button"
+                key={id}
+                id={`practice-tab-${id}`}
+                ref={element => { tabRefs.current[index] = element; }}
+                data-testid={`practice-tab-${id}`}
+                role="tab"
+                aria-selected={subTab === id}
+                aria-controls="practice-content"
+                disabled={busyPractice || planBusy || submittingReview || uploadingPhoto}
+                tabIndex={subTab === id ? 0 : -1}
+                onClick={() => setSubTab(id)}
+                onKeyDown={event => {
+                  if (event.isDefaultPrevented() || event.altKey || event.ctrlKey || event.metaKey) return;
+                  const next = event.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length
+                    : event.key === 'ArrowRight' ? (index + 1) % tabs.length
+                    : event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : -1;
+                  if (next < 0) return;
+                  event.preventDefault();
+                  tabRefs.current[next]?.focus();
+                  setSubTab(tabs[next].id);
+                }}
+              >
+                <Icon size={16} aria-hidden />{id === 'fsrs' && cardPlan ? zh ? '计划闪卡' : 'Plan card' : tab[lang]}
+              </button>
+            ))}
+          </div>
+          {subTab === 'drill' && step > 0 && (
+            <span className="study-caption">
+              {state?.practice_remaining ? zh ? `队列余 ${state.practice_remaining} 题 · ` : `${state.practice_remaining} left · ` : ''}
+              {closedBook ? zh ? '闭卷练习' : 'Closed book' : zh ? '开卷练习' : 'Open book'}
+            </span>
+          )}
+        </header>
+        {planId && cardPlan && !reviewedPlanCard && (
+          <aside className="study-plan study-between" data-testid="card-plan">
+            <div className="study-row"><Clock3 size={16} /><strong>{cardPlan.minutes} min</strong>
+              {cardPlan.firstStepOnly ? zh ? '先看卡面，回想要点' : 'Read the front and recall key points'
+                : zh ? '按计划复习，可能早于到期日' : 'Planned review, possibly ahead of schedule'}
+            </div>
+            {cardPlan.firstStepOnly && !flipped
+              ? <button className="study-secondary" type="button" disabled={cardBusy} onClick={onPlanNext}>
+                  {zh ? '结束本组，不评分' : 'Finish without rating'}
+                </button>
+              : <span>{zh ? '剩余 ' + cardPlan.remaining + ' 项' : cardPlan.remaining + ' more'}</span>}
+          </aside>
+        )}
+        {subTab === 'drill' && checkpoint && (
+          <aside className="study-plan study-between" data-testid="practice-plan" aria-live="polite">
+            <div className="study-row">
+              {checkpoint.ready ? <CheckCircle2 size={16} /> : <Clock3 size={16} />}
+              <strong>
+                {zh ? `预计 ${checkpoint.minutes} 分钟` : `~${checkpoint.minutes} min`}
+              </strong>
+              {checkpoint.firstStepOnly ? zh ? '只需读题，确认已知条件' : 'Read and identify the givens'
+                : zh ? '完成批改后继续' : 'Grade this question to continue'}
+            </div>
+            {checkpoint.remaining ? zh ? `本题后还剩 ${checkpoint.remaining} 题` : `${checkpoint.remaining} more`
+              : zh ? '最后一题' : 'Last question'}
+          </aside>
+        )}
+        <div
+          id="practice-content"
+          role="tabpanel"
+          ref={sheetRef}
+          tabIndex={0}
+          aria-labelledby={`practice-tab-${subTab}`}
+          className="study-sheet"
+          aria-busy={subTab === 'drill' ? busy : cardBusy}
+        >
+          {subTab === 'drill' ? renderDrill() : renderCards()}
+        </div>
+        {subTab !== 'drill' && (
+          <details
+            className="study-details study-radar"
+            data-testid="mistake-radar"
+            onToggle={event => setShowRadar(event.currentTarget.open)}
+          >
+            <summary><ChevronDown size={16} />{zh ? '错因、薄弱点与近期笔记' : 'Mistakes, weak topics and recent notes'}</summary>
+            {showRadar && (
+              <Suspense fallback={<span className="study-caption">{zh ? '正在读取…' : 'Loading…'}</span>}>
+                <PracticeRadar
+                  course={course} lang={lang} revision={radarRevision}
+                  onJumpToConcept={onJumpToConcept} onRunLens={onRunLens}
+                />
+              </Suspense>
+            )}
+          </details>
+        )}
+      </section>
 
       <VaulDrawerShell
         open={mobileSourceOpen}

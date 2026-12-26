@@ -544,7 +544,7 @@ def _private(path):
     )
 
 
-def save(data, values, *, api_key=None):
+def save(data, values, *, api_key=None, api_key_url=None):
     validate(values)
     if api_key is not None and (
         not isinstance(api_key, str) or not re.fullmatch(r"[!-~]{0,4096}", api_key)
@@ -576,6 +576,17 @@ def save(data, values, *, api_key=None):
                     web[effort] = level
         validate({k: v for k, v in web.items() if k not in ("api_key", "api_key_url")})
         if api_key is not None:
+            # Check the endpoint shown when editing, under the same lock as the
+            # write. Another tab or an environment override can change it.
+            effective_url = _settings(previous)["base_url"]
+            expected_url = api_key_url if api_key_url is not None else values.get(
+                "base_url", effective_url
+            )
+            if (
+                not isinstance(expected_url, str)
+                or expected_url.rstrip("/") != effective_url.rstrip("/")
+            ):
+                raise ValueError("API endpoint changed. Reload settings before saving the key.")
             # Remove an earlier manually configured key when clearing or replacing.
             if "api_key" in previous.get("providers", {}):
                 del previous["providers"]["api_key"]
@@ -585,7 +596,7 @@ def save(data, values, *, api_key=None):
                     raw,
                 )
             if api_key:
-                web.update(api_key=api_key, api_key_url=_settings(previous)["base_url"])
+                web.update(api_key=api_key, api_key_url=effective_url)
             else:
                 web.pop("api_key", None)
                 web.pop("api_key_url", None)

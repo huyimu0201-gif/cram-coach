@@ -9,8 +9,8 @@ export const THEME_META: Record<
   { zh: string; en: string; descZh: string; descEn: string; dark: boolean }
 > = {
   alabaster: {
-    zh: '书斋暖纸',
-    en: 'Warm Paper',
+    zh: '白陶',
+    en: 'Alabaster',
     descZh: '护眼暖白与松烟青绿',
     descEn: 'Editorial warm paper & teal',
     dark: false,
@@ -23,15 +23,15 @@ export const THEME_META: Record<
     dark: true,
   },
   crystal: {
-    zh: '冷晶玻璃',
+    zh: '水晶',
     en: 'Crystal',
     descZh: '通透冷白光学玻璃',
     descEn: 'Cool translucent glass',
     dark: false,
   },
   warm: {
-    zh: '暖炭夜读',
-    en: 'Charcoal',
+    zh: '羊皮纸',
+    en: 'Parchment',
     descZh: '暖炭夜读与琥珀微光',
     descEn: 'Warm charcoal & amber',
     dark: true,
@@ -107,6 +107,7 @@ export const COACH_MODE_META: Record<CoachMode, { zh: string; en: string; descZh
 };
 
 export const STAGE_LABELS: Record<string, { zh: string; en: string }> = {
+  recognize: { zh: '识别扫描页', en: 'Read scanned pages' },
   scan: { zh: '扫描', en: 'Scan' },
   split: { zh: '拆卷', en: 'Split' },
   pair: { zh: '配图配对', en: 'Pair' },

@@ -209,7 +209,7 @@ export function SourcePane({
             <FileText className="size-4 shrink-0 text-[var(--accent)]" />
             <div className="min-w-0">
               <div className="flex items-center gap-1.5">
-                <span className="truncate text-xs font-semibold text-[var(--ink)]">
+                <span className="truncate text-sm font-semibold text-[var(--ink)]">
                   {page ? `${page.filename} · p.${page.num}` : `#${pageId}`}
                 </span>
                 {page?.current === false ? (
@@ -220,7 +220,7 @@ export function SourcePane({
                 ) : null}
               </div>
               {page?.anchor ? (
-                <div className="truncate text-[11px] text-[var(--mute)]">{page.anchor}</div>
+                <div className="truncate text-xs text-[var(--mute)]">{page.anchor}</div>
               ) : null}
             </div>
           </div>
@@ -229,7 +229,7 @@ export function SourcePane({
               type="button"
               onClick={onClose}
               aria-label={lang === 'zh' ? '收起原页' : 'Close source pane'}
-              className="inline-flex size-7 items-center justify-center rounded-lg text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)] cursor-pointer"
+              className="inline-flex size-[var(--control-h)] shrink-0 items-center justify-center rounded-lg text-[var(--mute)] hover:bg-[var(--card)] hover:text-[var(--ink)] cursor-pointer"
             >
               {mode === 'sidebar' ? <PanelLeftClose className="size-4" /> : <X className="size-4" />}
             </button>
@@ -256,10 +256,10 @@ export function SourcePane({
                     <div className="font-semibold text-[var(--warn)]">
                       {lang === 'zh' ? '检测到扫描或低文本图片页' : 'Scanned / Low-text image page'}
                     </div>
-                    <p className="text-[11px] text-[var(--ink)]/85">
+                    <p className="text-sm text-[var(--ink)] leading-relaxed">
                       {lang === 'zh'
-                        ? '导入时不会自动调用视觉模型。可按需点击识别本页，转写内容将带待核对警示写入正文。'
-                        : 'No vision call runs on import. Recognize on demand to append transcribed text.'}
+                        ? '识别会将所选页图提交给已配置的视觉模型，转写内容会标为待核对并保存在本地。'
+                        : 'Recognition sends the selected page image to your configured vision model and saves its transcription locally for review.'}
                     </p>
                   </div>
                 </div>
@@ -270,7 +270,7 @@ export function SourcePane({
                     aria-label={lang === 'zh' ? '选择待识别图片' : 'Select image to recognize'}
                     value={selectedMediaId ?? ''}
                     onChange={(e) => setSelectedMediaId(e.target.value ? Number(e.target.value) : null)}
-                    className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-1 text-[11px] text-[var(--ink)]"
+                    className="rounded-lg border border-[var(--line)] bg-[var(--card)] px-2 py-1 text-sm min-h-[var(--control-h)] text-[var(--ink)]"
                   >
                     <option value="">{lang === 'zh' ? '默认整页预览/最大图' : 'Default best image'}</option>
                     {mediaList.map((m) => (
@@ -286,7 +286,7 @@ export function SourcePane({
                     data-testid="source-recognize-btn"
                     disabled={ocrBusy}
                     onClick={handleRecognizePage}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--warn)] px-3 py-1.5 text-[11px] font-semibold text-white hover:brightness-95 cursor-pointer disabled:opacity-60"
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[var(--solid)] px-3 py-2 text-sm min-h-[var(--control-h)] font-semibold text-[var(--solid-ink)] hover:brightness-95 cursor-pointer disabled:opacity-60"
                   >
                     {ocrBusy ? <Loader2 className="size-3.5 animate-spin" /> : <ScanText className="size-3.5" />}
                     <span>{lang === 'zh' ? '识别本页 (OCR)' : 'Recognize Page'}</span>
@@ -295,7 +295,7 @@ export function SourcePane({
               </div>
 
               {ocrError ? (
-                <div className="rounded-lg border border-[var(--danger)]/35 bg-[var(--card)] p-2.5 text-[11px] text-[var(--danger)] space-y-1.5">
+                <div className="rounded-lg border border-[var(--danger)]/35 bg-[var(--card)] p-2.5 text-xs text-[var(--danger)] space-y-1.5">
                   <p>{ocrError.warning || VISION_ERROR_META[ocrError.code]?.[lang]}</p>
                   {ocrError.code === 'vision_unavailable' && onOpenSettings ? (
                     <button
@@ -345,7 +345,7 @@ export function SourcePane({
               {/* Courseware Embedded Media Gallery */}
               {mediaList.length > 0 ? (
                 <div className="space-y-1.5">
-                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-[var(--mute)]">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--mute)]">
                     <ImageIcon className="size-3.5 text-[var(--accent)]" />
                     <span>
                       {lang === 'zh'
@@ -396,7 +396,7 @@ export function SourcePane({
                     data-testid="source-page-body"
                     data-little-source={page.current !== false ? 'page' : undefined}
                     data-little-id={page.current !== false ? page.id : undefined}
-                    className="cc-reading-prose rounded-xl border border-[var(--line)] bg-[var(--paper)]/80 p-3.5 text-xs leading-relaxed text-[var(--ink)] space-y-2.5"
+                    className="cc-reading-prose rounded-xl border border-[var(--line)] bg-[var(--paper)]/80 p-3.5 text-base leading-relaxed text-[var(--ink)] space-y-2.5"
                   >
                     {bodySegments.length === 0 ? (
                       <div className="text-[var(--mute)]">
@@ -414,7 +414,7 @@ export function SourcePane({
                         ) : (
                           <div
                             key={`txt-${idx}`}
-                            className="whitespace-pre-wrap text-xs leading-relaxed text-[var(--ink)]"
+                            className="whitespace-pre-wrap text-base leading-relaxed text-[var(--ink)]"
                           >
                             {seg.text}
                           </div>

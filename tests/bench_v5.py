@@ -211,7 +211,10 @@ window.getComputedStyle = (...args) => {
 window.counts = {DashboardView:0, TutorView:0, GraphView:0, MockExamView:0};
 const signature = {DashboardView:"onResumeStudy", TutorView:"onPendingSessionConsumed",
   GraphView:"onSelectConceptForTutor", MockExamView:"onPendingExamConsumed"};
-const previous = new Map();
+// A preloaded view and its lazy boundary receive the same props. Keep their
+// fiber identities separate: both nodes can be reused during a clock commit
+// and a retained PerformedWork flag alone does not imply a fresh render.
+const previous = new Map(Object.keys(signature).map(name => [name, new WeakMap()]));
 window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
   supportsFiber:true, inject:()=>1, onCommitFiberUnmount(){},
   onCommitFiberRoot(id,root) {
@@ -223,8 +226,9 @@ window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = {
       if (typeof f.type !== 'function' || !f.memoizedProps) continue;
       for (const [view, prop] of Object.entries(signature)) {
         if (typeof f.memoizedProps[prop] !== "function") continue;
-        if (previous.get(view) !== f && (f.flags & 1)) counts[view]++;
-        previous.set(view, f);
+        const instances = previous.get(view);
+        if (instances.get(f.type) !== f && (f.flags & 1)) counts[view]++;
+        instances.set(f.type, f);
       }
     }
   }
@@ -248,6 +252,7 @@ def browser_check(url):
             else None,
         )
         page.on("pageerror", lambda error: errors.append(error.name))
+        page.on("console", lambda msg: errors.append(msg.type) if msg.type == "error" else None)
         page.add_init_script(INIT)
         page.goto(url + "/?no_onboarding=1", wait_until="networkidle")
         page.get_by_test_id("dashboard-view").wait_for()
@@ -295,6 +300,15 @@ def browser_check(url):
             changes = {k: v - counts[k] for k, v in page.evaluate("counts").items()}
             print(name, first, "->", last, changes)
             assert first != last and not any(changes.values())
+            # Positive control on the same mounted view. Real input must be
+            # observed even if the lazy boundary itself does not render again.
+            if name == "tutor":
+                hint = page.get_by_test_id("tutor-hint-btn")
+                if hint.count() and hint.first.is_enabled():
+                    start_count = counts["TutorView"]
+                    hint.first.click()
+                    page.wait_for_function("n => counts.TutorView > n", arg=start_count)
+                    print("tutor interaction observed:", page.evaluate("counts.TutorView") - start_count)
         # Current builds paint static fluting with CSS. Archived distributions
         # can still use a canvas and must pause it outside the viewport.
         page.get_by_test_id("util-home").click()

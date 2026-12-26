@@ -6,7 +6,7 @@ export function createRecallClock(now = () => performance.now()) {
   return {
     resume() { started ??= now(); },
     pause() { elapsed = current(); started = null; },
-    reset() { elapsed = 0; if (started !== null) started = now(); },
+    reset(offset = 0) { elapsed = offset; if (started !== null) started = now(); },
     milliseconds() { return Math.round(current()); },
   };
 }

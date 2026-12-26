@@ -331,7 +331,7 @@ def _merge_templates(src, dest):
     return imported
 
 
-def _replace(src, dest, archive, course, replace, portable):
+def _replace(src, dest, archive, course, replace, portable, *, undo_dir=None):
     if not dest.in_transaction:
         dest.execute("BEGIN IMMEDIATE")
     _check_scope(dest, course)
@@ -370,6 +370,13 @@ def _replace(src, dest, archive, course, replace, portable):
         raise ValueError("Wrong course")
     members = {"manifest.json", "study.sqlite"}
     imported = 0
+    # The upload may have taken minutes. Include edits committed during it,
+    # and abort the replacement if the local undo image cannot be published.
+    undo = None
+    if undo_dir is not None:
+        from .time_machine import undo_checkpoint
+
+        undo = undo_checkpoint(dest, undo_dir)
     with _copying(dest):
         clear_scope(dest, course)
         offsets = _offsets(src, dest, expected) if course is not None else {}
@@ -468,6 +475,8 @@ def _replace(src, dest, archive, course, replace, portable):
     )
     if portable:
         result["imported_lenses"] = imported
+    if undo:
+        result["undo_snapshot_id"] = undo
     return result
 
 
@@ -526,7 +535,10 @@ def _restore(data, payload, course, replace, portable, *, connection=None):
                 src.row_factory = sqlite3.Row
                 src.execute("PRAGMA trusted_schema=OFF")
                 src.execute("PRAGMA query_only=ON")
-                return _replace(src, dest, archive, course, replace, portable)
+                return _replace(
+                    src, dest, archive, course, replace, portable,
+                    undo_dir=data if replace and course is None else None,
+                )
     except (
         BadZipFile,
         KeyError,

@@ -12,6 +12,7 @@ import {
   Upload,
 } from 'lucide-react';
 import { apiPost, getMediaUrl, uploadMedia } from '@/lib/api';
+import { canReadScans, destination, modelProvider, providerName } from '@/components/preferences/modelPrivacy';
 import { MISTAKE_TAGS, VISION_ERROR_META, mistakeTagLabel } from '@/lib/i18n';
 import type {
   Lang,
@@ -26,9 +27,8 @@ import { playSound } from '@/lib/prismSound';
 import { StreamMarkdown } from '@/components/ui/StreamMarkdown';
 import { DropzoneField } from '@/components/ui/DropzoneField';
 import { TraceCapsule } from '@/components/ui/TraceCapsule';
-import { PrismImageLightbox, PrismSpotlightCard } from '@/components/ui/PrismPrimitives';
-import { PulsingBorderGlow } from '@/components/ui/ShaderEffects';
-import { BlurFade, GlareHover, Magnetic, TextShimmerWave } from '@/components/ui/MagicPrimitives';
+import { PrismImageLightbox } from '@/components/ui/PrismPrimitives';
+import '@/styles/vision.css';
 import { AICitationsBar, ChainOfThought } from '@/components/ui/AIWorkbench';
 import { toast } from '@/components/ui/sonner';
 
@@ -65,6 +65,7 @@ export function VisionSolverView({
   onOpenPage,
   onOpenSettings,
   onJumpToFsrs,
+  initialMedia,
   lang,
 }: {
   course: string;
@@ -79,6 +80,7 @@ export function VisionSolverView({
   onOpenPage: (pageId: number, cite?: string) => void;
   onOpenSettings: () => void;
   onJumpToFsrs: () => void;
+  initialMedia?: MediaItem | null;
   lang: Lang;
 }) {
   const [media, setMedia] = useState<MediaItem | null>(null);
@@ -92,23 +94,30 @@ export function VisionSolverView({
   const [recent, setRecent] = useState<RecentVisionEntry[]>(() => loadRecent(course));
   const [lightbox, setLightbox] = useState<{ src: string; alt: string; meta: string } | null>(null);
 
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const revision = useRef(0);
 
   useEffect(() => {
-    setMedia(null);
+    revision.current++;
+    setMedia(initialMedia ?? null);
     setSolution(null);
     setQuestionNote('');
     setConceptId('');
     setRecent(loadRecent(course));
-  }, [course]);
+    setUploading(false);
+    setSolving(false);
+    setSavingCard(false);
+    return () => { revision.current++; };
+  }, [course, initialMedia]);
 
   const handleUploadFile = useCallback(
     async (file: Blob) => {
       if (!course) return;
+      const version = ++revision.current;
       setUploading(true);
       setSolution(null);
       try {
         const uploaded = await uploadMedia(course, file);
+        if (version !== revision.current) return;
         playSound('glint');
         setMedia(uploaded);
         toast.success(
@@ -119,37 +128,18 @@ export function VisionSolverView({
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
       } finally {
-        setUploading(false);
+        if (version === revision.current) setUploading(false);
       }
     },
     [course, lang],
   );
 
-  // Global Ctrl+V paste listener while on Vision Solver view
-  useEffect(() => {
-    const onPaste = (e: ClipboardEvent) => {
-      const items = e.clipboardData?.items;
-      if (!items) return;
-      for (const item of Array.from(items)) {
-        if (item.type === 'image/png' || item.type === 'image/jpeg') {
-          const blob = item.getAsFile();
-          if (blob) {
-            e.preventDefault();
-            handleUploadFile(blob);
-            return;
-          }
-        }
-      }
-    };
-    window.addEventListener('paste', onPaste);
-    return () => window.removeEventListener('paste', onPaste);
-  }, [handleUploadFile]);
-
   const handleSolve = async () => {
-    if (!media || solving) {
+    if (!media || solving || savingCard || !canReadScans(settings)) {
       if (!media) toast.error(lang === 'zh' ? '请先粘贴或上传题目截图' : 'Upload or paste a screenshot first');
       return;
     }
+    const version = ++revision.current;
     setSolving(true);
     const params: Record<string, unknown> = {
       course,
@@ -164,7 +154,7 @@ export function VisionSolverView({
         params,
         lang === 'zh' ? '正在识图并检索本课公式解题...' : 'Solving screenshot with course context...',
       );
-      if (!res) return;
+      if (!res || version !== revision.current) return;
       if (res.error) {
         toast.error(res.error);
         return;
@@ -188,14 +178,18 @@ export function VisionSolverView({
         });
       }
     } finally {
-      setSolving(false);
+      if (version === revision.current) setSolving(false);
     }
   };
 
   const handleLoadRecent = async (sid: number) => {
+    const version = ++revision.current;
     try {
       const res = await apiPost<VisionSolution>('vision_get', { course, solution_id: sid });
+      if (version !== revision.current) return;
       setSolution(res);
+      setQuestionNote('');
+      setConceptId('');
       if (res.media) setMedia(res.media);
       if (res.mistake_tag) setSaveTag(res.mistake_tag);
     } catch (err) {
@@ -205,6 +199,7 @@ export function VisionSolverView({
 
   const handleSaveToRadar = async () => {
     if (!solution?.solution_id) return;
+    const version = ++revision.current;
     setSavingCard(true);
     try {
       const updated = await apiPost<VisionSolution>('vision_save', {
@@ -212,58 +207,43 @@ export function VisionSolverView({
         solution_id: solution.solution_id,
         mistake_tag: saveTag,
       });
+      if (version !== revision.current) return;
       setSolution(updated);
       playSound('crystal');
       toast.success(
         lang === 'zh'
-          ? `已收入错题雷达，并生成带图 FSRS 卡 #${updated.card_id}`
+          ? `已加入错题，并生成带图复习卡 #${updated.card_id}`
           : `Saved to radar & created FSRS card #${updated.card_id}`,
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingCard(false);
+      if (version === revision.current) setSavingCard(false);
     }
   };
 
-  const visionDisabled = settings && !settings.vision;
-
+  const visionDisabled = !canReadScans(settings);
+  const busy = solving || savingCard || uploading;
+  const zh = lang === 'zh';
   return (
-    <div className="mx-auto max-w-[1400px] overflow-x-clip px-3 pb-14 pt-20 max-xl:pt-28 sm:px-6 space-y-5">
-      {/* Header Banner */}
-      <BlurFade className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold tracking-tight text-[var(--ink)] flex items-center gap-2">
-            <ImagePlus className="size-5 text-[var(--accent)]" />
-            <span>{lang === 'zh' ? '截图解题工作台 (Vision Solver)' : 'Vision Solver'}</span>
-          </h1>
-          <p className="text-xs text-[var(--mute)] mt-0.5">
-            {lang === 'zh'
-              ? '支持 Ctrl+V 直接粘贴或拖拽 PNG/JPEG（≤ 6 MiB），结合本课公式出处解题，一键生成带图 FSRS 卡与 Anki .apkg。'
-              : 'Paste (Ctrl+V) or drop PNG/JPEG (≤ 6 MiB) to solve with course sources and save image FSRS cards.'}
-          </p>
-        </div>
-        {visionDisabled ? (
-          <button
-            type="button"
-            onClick={onOpenSettings}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--warn)]/45 bg-[var(--warn-tint)] px-3 py-1.5 text-xs font-semibold text-[var(--warn)] cursor-pointer hover:brightness-95"
-          >
-            <Settings2 className="size-3.5" />
-            <span>{lang === 'zh' ? '视觉识图未开启，点击前往设置' : 'Vision OFF — Open Settings'}</span>
-          </button>
-        ) : null}
-      </BlurFade>
-
+    <div className="nw-page nw-vision">
+      <header className="nw-heading">
+        <h1>{zh ? '截图解题' : 'Solve a screenshot'}</h1>
+        <button type="button" onClick={onOpenSettings} className="nw-btn" data-testid="vision-provider">
+          <Settings2 />
+          {visionDisabled || !settings ? (zh ? '设置识图服务' : 'Configure vision') :
+            (zh ? '识图服务 · ' : 'Vision · ') + providerName(modelProvider(settings, 'vision'), lang)}
+        </button>
+      </header>
       <div className="grid gap-5 lg:grid-cols-[minmax(320px,0.92fr)_minmax(0,1.25fr)] items-start">
         {/* Left: Upload / Paste Zone */}
         <section className="space-y-4">
-          <PrismSpotlightCard className="surface-card rounded-2xl p-5 space-y-4">
+          <div className="surface-card rounded-2xl p-5 space-y-4">
             <DropzoneField
               testId="vision-dropzone"
               accept={{ 'image/png': ['.png'], 'image/jpeg': ['.jpg', '.jpeg'] }}
               maxSize={6 * 1024 * 1024}
-              disabled={uploading}
+              disabled={busy}
               onFiles={(files) => {
                 if (files[0]) handleUploadFile(files[0]);
               }}
@@ -273,7 +253,7 @@ export function VisionSolverView({
               {uploading ? (
                 <div className="flex flex-col items-center gap-2 text-[var(--accent)]">
                   <Loader2 className="size-7 animate-spin" />
-                  <span className="text-xs font-medium">{lang === 'zh' ? '正在校验并上传原图...' : 'Uploading...'}</span>
+                  <span className="text-sm font-medium">{lang === 'zh' ? '正在检查图片…' : 'Uploading...'}</span>
                 </div>
               ) : media ? (
                 <div
@@ -298,13 +278,14 @@ export function VisionSolverView({
                       className="max-h-72 w-full object-contain"
                     />
                   </button>
-                  <div className="flex items-center justify-between text-[11px] text-[var(--mute)]">
+                  <div className="flex items-center justify-between text-[13px] text-[var(--mute)]">
                     <span className="font-mono">
                       Media #{media.id} · {media.width}×{media.height} · {media.mime}
                     </span>
                     <button
                       type="button"
-                      onClick={() => setMedia(null)}
+                      disabled={busy}
+                      onClick={() => { revision.current++; setMedia(null); setSolution(null); }}
                       className="font-semibold text-[var(--accent)] hover:underline cursor-pointer"
                     >
                       {lang === 'zh' ? '更换图片' : 'Replace'}
@@ -317,9 +298,9 @@ export function VisionSolverView({
                     <Upload className="size-5" />
                   </div>
                   <div className="text-sm font-semibold text-[var(--ink)]">
-                    {lang === 'zh' ? '按 Ctrl+V 粘贴截图，或拖拽/点击上传' : 'Press Ctrl+V to paste, or drop/click image'}
+                    {lang === 'zh' ? '拖入图片、选择文件或按 Ctrl+V' : 'Press Ctrl+V to paste, or drop/click image'}
                   </div>
-                  <p className="text-[11px] text-[var(--mute)]">
+                  <p className="text-[13px] text-[var(--mute)]">
                     {lang === 'zh'
                       ? '支持 PNG / JPEG，单文件 ≤ 6 MiB（自动剥离元数据并按课程去重）'
                       : 'PNG / JPEG up to 6 MiB (metadata stripped, deduplicated)'}
@@ -328,7 +309,7 @@ export function VisionSolverView({
               )}
             </DropzoneField>
 
-            <div className="space-y-3 text-xs">
+            <div className="space-y-3 text-sm">
               <label className="block space-y-1">
                 <span className="font-semibold text-[var(--ink)]">
                   {lang === 'zh' ? '补充要求（可选，最多 2000 字）' : 'Additional prompt (optional)'}
@@ -338,19 +319,19 @@ export function VisionSolverView({
                   maxLength={2000}
                   value={questionNote}
                   onChange={(e) => setQuestionNote(e.target.value)}
-                  placeholder={lang === 'zh' ? '例：请重点解释为什么使用面积公式而不是周长' : 'e.g., Explain why this formula applies'}
-                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-xs text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
+                  placeholder={lang === 'zh' ? '例如，请解释这里为什么用面积公式' : 'e.g., Explain why this formula applies'}
+                  className="nw-input w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-sm text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
                 />
               </label>
 
               <label className="block space-y-1">
                 <span className="font-semibold text-[var(--ink)]">
-                  {lang === 'zh' ? '关联考点（可选，辅助召回）' : 'Target concept (optional)'}
+                  {lang === 'zh' ? '关联考点（可选）' : 'Target concept (optional)'}
                 </span>
                 <select
                   value={conceptId === '' ? '' : String(conceptId)}
                   onChange={(e) => setConceptId(e.target.value ? Number(e.target.value) : '')}
-                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-xs text-[var(--ink)]"
+                  className="nw-input w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-2 text-sm text-[var(--ink)]"
                 >
                   <option value="">{lang === 'zh' ? '自动全课检索' : 'Auto course-wide recall'}</option>
                   {(outline?.concepts ?? []).map((c) => (
@@ -361,31 +342,37 @@ export function VisionSolverView({
                 </select>
               </label>
 
-              <Magnetic className="w-full">
+              <p className="nw-help nw-vision-privacy break-words" data-testid="vision-boundary">
+                {visionDisabled
+                  ? zh ? '图片只保存在本机。启用识图服务后再开始解题。' : 'Images are stored locally. Enable vision before solving.'
+                  : settings && (zh
+                    ? `点击解题后，图片、补充要求和必要的资料片段将发送到 ${destination(settings, 'vision', lang)}。`
+                    : `Solving sends the image, your prompt and relevant excerpts to ${destination(settings, 'vision', lang)}.`)}
+              </p>
                 <button
                   type="button"
                   data-testid="vision-solve-btn"
-                  disabled={!media || solving || uploading}
+                  disabled={!media || busy || visionDisabled}
                   onClick={handleSolve}
                   className="cc-press flex w-full items-center justify-center gap-2 rounded-xl bg-[var(--solid)] py-2.5 text-sm font-semibold text-[var(--solid-ink)] shadow-sm hover:brightness-110 transition-all cursor-pointer disabled:opacity-50"
                 >
                   {solving ? <Loader2 className="size-4 animate-spin" /> : <Sparkles className="size-4" />}
                   {solving ? (
-                    <TextShimmerWave className="text-[var(--solid-ink)]">
+                    <span className="text-[var(--solid-ink)]">
                       {lang === 'zh' ? '识图推理中...' : 'Solving...'}
-                    </TextShimmerWave>
+                    </span>
                   ) : (
                     <span>{lang === 'zh' ? '识图并结合课件解题' : 'Solve Screenshot'}</span>
                   )}
                 </button>
-              </Magnetic>
+
             </div>
-          </PrismSpotlightCard>
+          </div>
 
           {/* Recent Solutions Strip */}
           {recent.length > 0 ? (
             <div className="surface-card rounded-2xl p-4 space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--mute)]">
+              <div className="flex items-center gap-1.5 text-sm font-semibold text-[var(--mute)]">
                 <History className="size-3.5" />
                 <span>{lang === 'zh' ? '本课最近解题记录' : 'Recent Solutions'}</span>
               </div>
@@ -394,9 +381,10 @@ export function VisionSolverView({
                   <button
                     key={r.solution_id}
                     type="button"
+                    disabled={busy}
                     onClick={() => handleLoadRecent(r.solution_id)}
                     className={cn(
-                      'rounded-xl border px-2.5 py-1 text-[11px] transition-colors cursor-pointer max-w-[180px] truncate',
+                      'rounded-xl border px-2.5 py-1 text-[13px] transition-colors cursor-pointer max-w-[180px] truncate',
                       solution?.solution_id === r.solution_id
                         ? 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)] font-semibold'
                         : 'border-[var(--line)] bg-[var(--paper)] text-[var(--ink)] hover:border-[var(--accent)]',
@@ -412,17 +400,16 @@ export function VisionSolverView({
 
         {/* Right: Structured Solution Dossier */}
         <section className="relative surface-card overflow-hidden rounded-2xl p-5 sm:p-6 min-h-[380px] cc-reading-prose">
-          <PulsingBorderGlow active={solving} tone="accent" roundness={0.3} className="opacity-65" />
           {!solution ? (
             <div className="flex h-full min-h-[320px] flex-col items-center justify-center text-center text-sm text-[var(--mute)] space-y-2">
-              <ImagePlus className="size-9 opacity-40" />
+              <ImagePlus className="size-9 text-[var(--accent)]" />
               <p className="font-medium text-[var(--ink)]">
-                {lang === 'zh' ? '上传题目截图后，将在此生成分层解析' : 'Upload a screenshot to generate a structured solution'}
+                {lang === 'zh' ? '这里会显示解题步骤' : 'Your solution will appear here'}
               </p>
-              <p className="text-xs max-w-sm">
+              <p className="text-sm max-w-sm">
                 {lang === 'zh'
-                  ? '包含：识别题干、直觉切入、起始公式、逐步推导、易错警示与可点击的课内出处。'
-                  : 'Includes transcription, intuition, formula, steps, pitfalls, and verified course citations.'}
+                  ? '对照课件检查题干和推导。确认无误后可以把它存成带图复习卡。'
+                  : 'Check the transcription and reasoning against the sources before saving a review card.'}
               </p>
             </div>
           ) : solution.code ? (
@@ -440,7 +427,7 @@ export function VisionSolverView({
                         ? lang === 'zh' ? '图片不可用 (image_unavailable)' : 'Image Unavailable'
                         : lang === 'zh' ? '识图结果核验未通过 (invalid_vision_result)' : 'Invalid Vision Result'}
                   </h3>
-                  <p className="text-xs text-[var(--ink)] leading-relaxed">
+                  <p className="text-sm text-[var(--ink)] leading-relaxed">
                     {solution.warning || VISION_ERROR_META[solution.code]?.[lang]}
                   </p>
                 </div>
@@ -449,7 +436,7 @@ export function VisionSolverView({
                 <button
                   type="button"
                   onClick={onOpenSettings}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--solid)] px-3.5 py-2 text-xs font-semibold text-[var(--solid-ink)] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--solid)] px-3.5 py-2 text-sm font-semibold text-[var(--solid-ink)] cursor-pointer"
                 >
                   <Settings2 className="size-3.5" />
                   <span>{lang === 'zh' ? '打开模型与视觉设置' : 'Open Vision Settings'}</span>
@@ -457,10 +444,10 @@ export function VisionSolverView({
               </div>
             </div>
           ) : (
-            <BlurFade className="space-y-4">
+            <div className="space-y-4">
               <div data-testid="vision-solution-card" className="space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--line)] pb-3">
-                <div className="flex items-center gap-2 text-xs">
+                <div className="flex items-center gap-2 text-sm">
                   <span className="rounded-full bg-[var(--tint)] px-2.5 py-0.5 font-mono font-semibold text-[var(--accent)]">
                     #{solution.solution_id}
                   </span>
@@ -469,13 +456,13 @@ export function VisionSolverView({
                   </span>
                 </div>
                 {solution.warning ? (
-                  <span className="text-[11px] text-[var(--warn)]">{solution.warning}</span>
+                  <span className="text-[13px] text-[var(--warn)]">{solution.warning}</span>
                 ) : null}
               </div>
 
               {solution.question ? (
                 <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)]/75 p-3.5 space-y-1">
-                  <div className="text-[11px] font-semibold text-[var(--mute)]">
+                  <div className="text-[13px] font-semibold text-[var(--mute)]">
                     {lang === 'zh' ? '识别题干' : 'Transcribed Question'}
                   </div>
                   <StreamMarkdown content={solution.question} lang={lang} />
@@ -485,18 +472,18 @@ export function VisionSolverView({
               <div className="grid gap-3 sm:grid-cols-2">
                 {solution.intuition ? (
                   <div className="rounded-xl border border-[var(--accent)]/35 bg-[var(--tint)]/35 p-3.5 space-y-1">
-                    <div className="text-[11px] font-semibold text-[var(--accent)]">
+                    <div className="text-[13px] font-semibold text-[var(--accent)]">
                       {lang === 'zh' ? '直觉切入' : 'Intuition'}
                     </div>
-                    <StreamMarkdown content={solution.intuition} lang={lang} className="text-xs" />
+                    <StreamMarkdown content={solution.intuition} lang={lang} className="text-sm" />
                   </div>
                 ) : null}
                 {solution.formula ? (
                   <div className="rounded-xl border border-[var(--good)]/40 bg-[var(--good-tint)]/45 p-3.5 space-y-1">
-                    <div className="text-[11px] font-semibold text-[var(--good)]">
+                    <div className="text-[13px] font-semibold text-[var(--good)]">
                       {lang === 'zh' ? '起始公式 / 规则' : 'Core Formula'}
                     </div>
-                    <StreamMarkdown content={solution.formula} lang={lang} className="text-xs font-semibold" />
+                    <StreamMarkdown content={solution.formula} lang={lang} className="text-sm font-semibold" />
                   </div>
                 ) : null}
               </div>
@@ -514,23 +501,23 @@ export function VisionSolverView({
               ) : null}
 
               {(solution.pitfalls ?? []).length > 0 ? (
-                <GlareHover className="rounded-xl border border-[var(--warn)]/40 bg-[var(--warn-tint)]/55 p-3.5 space-y-1.5">
-                  <div className="text-xs font-semibold text-[var(--warn)]">
+                <div className="rounded-xl border border-[var(--warn)]/40 bg-[var(--warn-tint)]/55 p-3.5 space-y-1.5">
+                  <div className="text-sm font-semibold text-[var(--warn)]">
                     {lang === 'zh' ? '易错警示' : 'Pitfalls'}
                   </div>
-                  <ul className="list-disc pl-4 space-y-1 text-xs text-[var(--ink)]">
+                  <ul className="list-disc pl-4 space-y-1 text-sm text-[var(--ink)]">
                     {solution.pitfalls!.map((pf, i) => (
                       <li key={i}>
                         <StreamMarkdown content={pf} lang={lang} />
                       </li>
                     ))}
                   </ul>
-                </GlareHover>
+                </div>
               ) : null}
 
               {/* Course Sources */}
               <div className="space-y-1.5">
-                <div className="text-xs font-semibold text-[var(--mute)]">
+                <div className="text-sm font-semibold text-[var(--mute)]">
                   {lang === 'zh' ? '课内出处' : 'Course Sources'}
                 </div>
                 {(solution.sources ?? []).length > 0 ? (
@@ -540,7 +527,7 @@ export function VisionSolverView({
                     lang={lang}
                   />
                 ) : (
-                  <div className="rounded-xl border border-[var(--warn)]/35 bg-[var(--warn-tint)]/45 px-3 py-2 text-[11px] text-[var(--warn)]">
+                  <div className="rounded-xl border border-[var(--warn)]/35 bg-[var(--warn-tint)]/45 px-3 py-2 text-[13px] text-[var(--warn)]">
                     {lang === 'zh'
                       ? '模型未提供可核实的课内出处（sources 为空），解答请结合原教材核对。'
                       : 'No verifiable course sources provided — please double-check with your textbook.'}
@@ -557,7 +544,7 @@ export function VisionSolverView({
               {/* Save to Mistake Radar & Generate Image FSRS Card */}
               <div className="rounded-2xl border border-[var(--line)] bg-[var(--side)]/55 p-4 space-y-3">
                 {solution.card_id ? (
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                     <div className="flex items-center gap-2 text-[var(--good)] font-semibold">
                       <CheckCircle2 className="size-4" />
                       <span>
@@ -569,14 +556,14 @@ export function VisionSolverView({
                     <button
                       type="button"
                       onClick={onJumpToFsrs}
-                      className="cc-badge-good rounded-xl px-3 py-1.5 text-[11px] font-semibold cursor-pointer"
+                      className="cc-badge-good rounded-xl px-3 py-1.5 text-[13px] font-semibold cursor-pointer"
                     >
                       {lang === 'zh' ? '去 FSRS 队列查看' : 'Open FSRS Queue'}
                     </button>
                   </div>
                 ) : (
                   <>
-                    <div className="text-xs font-semibold text-[var(--ink)]">
+                    <div className="text-sm font-semibold text-[var(--ink)]">
                       {lang === 'zh' ? '收入错题雷达 & 生成带图 FSRS 卡（支持带图 Anki 导出）' : 'Save to Mistake Radar & Image FSRS Card'}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
@@ -586,7 +573,7 @@ export function VisionSolverView({
                           type="button"
                           onClick={() => setSaveTag(t.tag)}
                           className={cn(
-                            'rounded-full border px-2.5 py-1 text-[11px] cursor-pointer transition-colors',
+                            'rounded-full border px-2.5 py-1 text-[13px] cursor-pointer transition-colors',
                             saveTag === t.tag
                               ? 'border-[var(--warn)] bg-[var(--warn-tint)] text-[var(--warn)] font-semibold'
                               : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)]',
@@ -601,7 +588,7 @@ export function VisionSolverView({
                       data-testid="vision-save-btn"
                       disabled={savingCard}
                       onClick={handleSaveToRadar}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--solid)] px-4 py-2 text-xs font-semibold text-[var(--solid-ink)] cursor-pointer disabled:opacity-60"
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--solid)] px-4 py-2 text-sm font-semibold text-[var(--solid-ink)] cursor-pointer disabled:opacity-60"
                     >
                       {savingCard ? <Loader2 className="size-3.5 animate-spin" /> : <BookmarkPlus className="size-3.5" />}
                       <span>{lang === 'zh' ? '确认收入错题雷达并建卡' : 'Save to Radar & Create Card'}</span>
@@ -610,7 +597,7 @@ export function VisionSolverView({
                 )}
               </div>
               </div>
-            </BlurFade>
+            </div>
           )}
         </section>
       </div>

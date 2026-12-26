@@ -9,6 +9,7 @@ const modules = {
   practice: preloadable(() => import('@/views/PracticeView').then(module => ({ default: module.PracticeView }))),
   vision: preloadable(() => import('@/views/VisionSolverView').then(module => ({ default: module.VisionSolverView }))),
   mock: preloadable(() => import('@/views/MockExamView').then(module => ({ default: module.MockExamView }))),
+  library: preloadable(() => import('@/views/LibraryView').then(module => ({ default: module.LibraryView }))),
   mobilePocket: preloadable(() => import('@/components/MobilePocketShell').then(module => ({ default: module.MobilePocketShell }))),
 };
 
@@ -17,6 +18,7 @@ export const GraphView = memo(modules.graph);
 export const MockExamView = memo(modules.mock);
 export const PracticeView = memo(modules.practice);
 export const VisionSolverView = memo(modules.vision);
+export const LibraryView = memo(modules.library);
 export const MobilePocketShell = memo(modules.mobilePocket);
 
 export function warmView(view: MainView) {

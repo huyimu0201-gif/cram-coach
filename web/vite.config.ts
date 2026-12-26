@@ -5,13 +5,13 @@ import path from 'node:path';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
-const backendPort = process.env.CRAM_COACH_PORT || '8765';
+const backendPort = process.env.NAIWA_COACH_PORT || process.env.CRAM_COACH_PORT || '8765';
 const backendTarget = `http://127.0.0.1:${backendPort}`;
 
 export default defineConfig({
   base: '/',
   plugins: [react(), tailwindcss(), {
-    name: 'cram-coach-offline-shell',
+    name: 'naiwa-coach-offline-shell',
     apply: 'build',
     writeBundle({ dir }, bundle) {
       // Include lazy chunks on the first install, before the device goes offline.
@@ -22,7 +22,7 @@ export default defineConfig({
       const worker = path.join(dir!, 'sw.js');
       const source = readFileSync(worker, 'utf8').replace('/* chunks */', JSON.stringify(files).slice(1, -1));
       const version = createHash('sha256').update(source);
-      for (const name of ['index.html', 'manifest.webmanifest', 'theme.js', 'markdown.js', ...mathFiles]) {
+      for (const name of ['index.html', 'manifest.webmanifest', 'theme.js', 'markdown.js', 'assets/app-icon.png', 'assets/app-icon-192.png', ...mathFiles]) {
         version.update(readFileSync(path.join(dir!, name)));
       }
       writeFileSync(worker, source.replace('SHELL_VERSION', version.digest('hex').slice(0, 16)));

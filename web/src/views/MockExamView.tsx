@@ -1,3 +1,4 @@
+import { ExamSetup } from '@/components/ExamSetup';
 import { bindShortcuts } from '@/lib/shortcuts';
 import { useOverlayGuard } from '@/lib/overlayStack';
 import { DraftSlot } from '@/components/ui/DraftSlot';
@@ -10,31 +11,27 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
-  Clock,
   FileText,
   Flag,
   HelpCircle,
   ImagePlus,
-  Layers,
   Loader2,
   Lock,
-  Play,
-  Plus,
   RotateCcw,
   Scale,
   Send,
   Sparkles,
-  Trash2,
   X,
 } from 'lucide-react';
 import { apiPost, ApiError, getMediaUrl, MockSaveQueue, uploadMedia } from '@/lib/api';
+import {
+  canReadScans, destination, examSubmission, hasModel, type GradingTier,
+} from '@/components/preferences/modelPrivacy';
 import { MISTAKE_TAGS, QUESTION_KIND_META, mistakeTagLabel } from '@/lib/i18n';
 import {
   readSubmittedExams,
   removeSubmittedExam,
   upsertSubmittedExam,
-  validateBlueprintDraft,
-  type BlueprintDraftRow,
 } from '@/lib/v5Helpers';
 import type {
   CrossGradeInfo,
@@ -43,11 +40,10 @@ import type {
   MistakeTag,
   MockDisputesResponse,
   MockExam,
-  QuestionKind,
   SettingsConfig,
   SubmittedExamSummary,
 } from '@/lib/types';
-import { cn, formatClock } from '@/lib/utils';
+import { cn } from '@/lib/utils';
 import { playSound } from '@/lib/prismSound';
 import { StreamMarkdown } from '@/components/ui/StreamMarkdown';
 import { DropzoneField } from '@/components/ui/DropzoneField';
@@ -57,8 +53,6 @@ import { NumberFlow } from '@/components/ui/NumberFlow';
 import {
   AnimatedCircularProgressBar,
   BlurFade,
-  DirectionAwareTabs,
-  Magnetic,
 } from '@/components/ui/MagicPrimitives';
 import { AICrossGradeDiff } from '@/components/ui/AIWorkbench';
 import { registerLittleSourceText } from '@/lib/littleSource';
@@ -83,12 +77,6 @@ export interface MockExamViewProps {
   lang: Lang;
 }
 
-const DEFAULT_BLUEPRINT_ROWS: BlueprintDraftRow[] = [
-  { type: 'choice', count: '1', points: '20' },
-  { type: 'calculation', count: '1', points: '35' },
-  { type: 'short', count: '1', points: '45' },
-];
-
 const MAX_ANSWER_LEN = 12000;
 
 function activeExamStorageKey(course: string) {
@@ -105,31 +93,19 @@ function CrossGradeDiffCard(props: {
   return <AICrossGradeDiff {...props} />;
 }
 
-const MockClock = memo(function MockClock({ onTimeout }: { onTimeout: () => void }) {
+const ExamDeadline = memo(function ExamDeadline({ onTimeout }: { onTimeout: () => void }) {
   const remainingSec = useStore(useWorkspace().clock.remaining);
   useEffect(() => {
     if (remainingSec === 0) onTimeout();
   }, [remainingSec, onTimeout]);
-  if (remainingSec === null) return null;
-  return (
-    <div
-      data-testid="mock-countdown"
-      className={cn(
-        'inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 font-mono text-sm font-bold tabular-nums',
-        remainingSec <= 300 ? 'cc-badge-danger' : 'bg-[var(--tint)] text-[var(--accent)]',
-      )}
-    >
-      <Clock className="size-4" />
-      <span>{formatClock(remainingSec)}</span>
-    </div>
-  );
+  return null;
 });
 
 const TimeWarning = memo(function TimeWarning({ lang }: { lang: Lang }) {
   const remainingSec = useStore(useWorkspace().clock.remaining);
   if (remainingSec === null || remainingSec > 60) return null;
   return (
-    <div className="flex items-center gap-1.5 text-xs text-[var(--danger)]">
+    <div className="flex items-center gap-1.5 text-sm text-[var(--danger)]">
       <AlertCircle className="size-3.5" />
       <span>{lang === 'zh' ? '不足 1 分钟，倒计时结束将自动交卷结算。' : 'Less than 1 min left — auto-submits at 0:00.'}</span>
     </div>
@@ -160,15 +136,9 @@ export function MockExamView({
 }: MockExamViewProps) {
   const [subTab, setSubTab] = useState<'exam' | 'disputes'>('exam');
 
-  // Setup options
-  const [examMode, setExamMode] = useState<'open' | 'closed'>('open');
   const [dualGrade, setDualGrade] = useState(false);
-  const [durationMin, setDurationMin] = useState<number>(90);
-  const [count, setCount] = useState<number>(10);
-  const [useBlueprint, setUseBlueprint] = useState(false);
-  const [blueprintRows, setBlueprintRows] = useState<BlueprintDraftRow[]>(DEFAULT_BLUEPRINT_ROWS);
-  const [allowModelSupplement, setAllowModelSupplement] = useState(false);
-  const [modelGradeTier, setModelGradeTier] = useState<'local' | 'core' | 'light'>('local');
+  const [modelGradeTier, setModelGradeTier] = useState<GradingTier>('local');
+  const [readPhotos, setReadPhotos] = useState(false);
   const [creating, setCreating] = useState(false);
 
   // Active or submitted exam
@@ -206,13 +176,17 @@ export function MockExamView({
   const saveQueueRef = useRef<MockSaveQueue | null>(null);
   const autoSubmittedRef = useRef(false);
   const submitRef = useRef<(opts?: { textOnly?: boolean }) => Promise<void>>(async () => {});
-  const isOnlineModel = Boolean(settings && settings.core !== 'offline');
+  const reasoningEnabled = hasModel(settings, 'reasoning');
+  const lightEnabled = hasModel(settings, 'light');
+  const dualAvailable = (reasoningEnabled || lightEnabled) && hasModel(settings, 'auxiliary');
+  const hasPhoto = !!exam?.items.some(item => item.media_id != null);
+  const { tier, dual_grade: dual, text_only: textOnly } = examSubmission(
+    settings, modelGradeTier, dualGrade, hasPhoto && readPhotos,
+  );
 
-  // P1-07: Strict integer & bounds validation without silent truncation
-  const bpValidation = useMemo(() => validateBlueprintDraft(blueprintRows), [blueprintRows]);
-
+  const consumed = useRef(false);
   const initExam = useCallback(
-    (loaded: MockExam, keepActiveIdx = false) => {
+    (loaded: MockExam, keepActiveIdx = false, initialTier: GradingTier = 'local') => {
       if (loaded.error) {
         toast.error(loaded.error);
         return;
@@ -225,6 +199,11 @@ export function MockExamView({
       saveQueueRef.current = new MockSaveQueue(loaded.revision ?? 0);
       autoSubmittedRef.current = loaded.status === 'submitted';
       if (loaded.status === 'active') {
+        // Only a new paper inherits the explicit setup choice. Restoring a
+        // saved paper never reuses model or handwriting consent.
+        setModelGradeTier(initialTier);
+        setDualGrade(!!loaded.dual_grade && initialTier !== 'local');
+        setReadPhotos(false);
         sessionStorage.setItem(activeExamStorageKey(loaded.course), String(loaded.exam_id));
       } else {
         sessionStorage.removeItem(activeExamStorageKey(loaded.course));
@@ -238,6 +217,11 @@ export function MockExamView({
 
   // P0-03 & V5-05: Auto-restore active/pending exam and load recent submitted reports on course switch
   useEffect(() => {
+    // Clearing the navigation request must not reset a just-restored report.
+    if (consumed.current && pendingExamId == null) {
+      consumed.current = false;
+      return;
+    }
     setExam(null);
     setRecentSubmitted(readSubmittedExams(course));
     setActiveIdx(0);
@@ -257,11 +241,19 @@ export function MockExamView({
       .then((loaded) => {
         if (cancelled) return;
         initExam(loaded);
+        setRestoring(false);
+        consumed.current = pendingExamId != null;
         onPendingExamConsumed?.();
       })
-      .catch(() => {
+      .catch((error) => {
         if (!cancelled) {
-          sessionStorage.removeItem(activeExamStorageKey(course));
+          consumed.current = pendingExamId != null;
+          setRestoring(false);
+          if (error instanceof ApiError && error.status === 404) {
+            sessionStorage.removeItem(activeExamStorageKey(course));
+            setRecentSubmitted(removeSubmittedExam(course, targetId));
+          }
+          toast.error(lang === 'zh' ? '无法恢复这份试卷，请稍后重试。' : 'Could not restore this exam. Try again later.');
           onPendingExamConsumed?.();
         }
       })
@@ -319,7 +311,7 @@ export function MockExamView({
       if (!exam || exam.status === 'submitted' || submitting) return;
       setSubmitting(true);
       try {
-        // P0-02: Flush save queue and REFUSE to submit if any item failed to sync!
+        // Flush before grading. Do not submit if any item failed to sync!
         const flushRes = saveQueueRef.current
           ? await saveQueueRef.current.flush()
           : { ok: true, failedItemIds: [] };
@@ -333,54 +325,28 @@ export function MockExamView({
         }
 
         const currentRev = saveQueueRef.current?.getRevision() ?? exam.revision;
-        const hasPhoto = exam.items.some((it) => Boolean(it.media_id));
-        const shouldUseAsync =
-          dualGrade || hasPhoto || (modelGradeTier !== 'local' && isOnlineModel);
-
-        if (shouldUseAsync) {
-          const params: Record<string, unknown> = {
-            course,
-            exam_id: exam.exam_id,
-            revision: currentRev,
-            dual_grade: dualGrade,
-            ...(modelGradeTier !== 'local' && isOnlineModel ? { tier: modelGradeTier } : {}),
-            ...(opts?.textOnly ? { text_only: true } : {}),
-          };
-          const res = await onRunAsyncJob<MockExam>(
-            'mock_submit',
-            params,
-            lang === 'zh' ? '正在核验草稿并交叉阅卷...' : 'Grading exam...',
-          );
-          if (!res) return;
-          if (res.error) {
-            if (hasPhoto && !opts?.textOnly) {
-              setTextOnlyFallback(true);
-            }
-            toast.error(res.error);
-            return;
-          }
-          initExam(res);
-          playSound('crystal');
-          if (res.warning) toast.warning(res.warning);
-          toast.success(
-            lang === 'zh'
-              ? `已交卷 · 总分 ${res.score ?? 0}/${res.total_points}`
-              : `Submitted · Score ${res.score ?? 0}/${res.total_points}`,
-          );
+        const params = {
+          course, exam_id: exam.exam_id, revision: currentRev, tier, dual_grade: dual,
+          text_only: textOnly || !!opts?.textOnly,
+        };
+        const res = tier === 'local' && params.text_only
+          ? await apiPost<MockExam>('mock_submit', params)
+          : await onRunAsyncJob<MockExam>(
+              'mock_submit', params,
+              lang === 'zh' ? '正在核对答卷…' : 'Checking answers…',
+            );
+        if (!res || res.error) {
+          if (!params.text_only) setTextOnlyFallback(true);
+          if (res?.error) toast.error(res.error);
           return;
         }
-
-        const res = await apiPost<MockExam>('mock_submit', {
-          course,
-          exam_id: exam.exam_id,
-          dual_grade: false,
-        });
         initExam(res);
         playSound('crystal');
+        if (res.warning) toast.warning(res.warning);
         toast.success(
           lang === 'zh'
-            ? `已交卷 · 总分 ${res.score ?? 0}/${res.total_points}`
-            : `Submitted · Score ${res.score ?? 0}/${res.total_points}`,
+            ? `已交卷 · 总分 ${res.score ?? '—'}/${res.total_points}`
+            : `Submitted · Score ${res.score ?? '—'}/${res.total_points}`,
         );
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
@@ -388,7 +354,7 @@ export function MockExamView({
         setSubmitting(false);
       }
     },
-    [exam, submitting, course, dualGrade, modelGradeTier, isOnlineModel, initExam, lang, onRunAsyncJob],
+    [exam, submitting, course, dual, tier, textOnly, initExam, lang, onRunAsyncJob],
   );
 
   submitRef.current = handleSubmitExam;
@@ -399,33 +365,11 @@ export function MockExamView({
     void submitRef.current();
   }, []);
 
-  const handleCreateExam = async () => {
-    if (useBlueprint && !bpValidation.valid) {
-      toast.error(bpValidation.errors[0] || (lang === 'zh' ? '请检查蓝图参数' : 'Invalid blueprint'));
-      return;
-    }
-
-    const payload: Record<string, unknown> = useBlueprint
-      ? {
-          course,
-          mode: examMode,
-          dual_grade: dualGrade,
-          duration_min: durationMin,
-          count: bpValidation.totalCount,
-          total_points: bpValidation.totalPoints,
-          blueprint: bpValidation.groups,
-        }
-      : {
-          course,
-          mode: examMode,
-          dual_grade: dualGrade,
-          duration_min: durationMin,
-          count,
-          total_points: 100,
-        };
-
-    playSound(examMode === 'closed' ? 'lock' : 'uplink');
-    if (allowModelSupplement && isOnlineModel) {
+  const handleCreateExam = async (payload: Record<string, unknown>, allowModelSupplement: boolean) => {
+    if (creating) return;
+    playSound(payload.mode === 'closed' ? 'lock' : 'uplink');
+    const initialTier = payload.dual_grade && dualAvailable ? (reasoningEnabled ? 'core' : 'light') : 'local';
+    if (allowModelSupplement && reasoningEnabled) {
       setCreating(true);
       try {
         const res = await onRunAsyncJob<MockExam>(
@@ -433,7 +377,7 @@ export function MockExamView({
           payload,
           lang === 'zh' ? '正在按蓝图组卷并按需补题...' : 'Assembling mock exam...',
         );
-        if (res) initExam(res);
+        if (res) initExam(res, false, initialTier);
       } finally {
         setCreating(false);
       }
@@ -443,7 +387,7 @@ export function MockExamView({
     setCreating(true);
     try {
       const res = await apiPost<MockExam>('mock_create', payload);
-      initExam(res);
+      initExam(res, false, initialTier);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -589,7 +533,7 @@ export function MockExamView({
         cell: ({ row }) => (
           <div>
             <div className="font-semibold text-[var(--ink)]">{row.original.title}</div>
-            <div className="font-mono text-[10px] text-[var(--mute)]">#{row.original.exam_id}</div>
+            <div className="font-mono text-xs text-[var(--mute)]">#{row.original.exam_id}</div>
           </div>
         ),
       },
@@ -609,7 +553,7 @@ export function MockExamView({
           const cg = row.original.cross_grade;
           const pct = Math.round((cg.gap_ratio ?? 0) * 100);
           return (
-            <span className={cn('rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold', cg.disputed ? 'cc-badge-danger' : 'cc-badge-good')}>
+            <span className={cn('rounded-full px-2 py-0.5 font-mono text-xs font-semibold', cg.disputed ? 'cc-badge-danger' : 'cc-badge-good')}>
               Δ{pct}%
             </span>
           );
@@ -629,11 +573,11 @@ export function MockExamView({
         header: lang === 'zh' ? '状态' : 'Status',
         cell: ({ row }) =>
           row.original.cross_grade.adjudicated ? (
-            <span className="cc-badge-accent rounded-full px-2 py-0.5 text-[10px] font-semibold">
+            <span className="cc-badge-accent rounded-full px-2 py-0.5 text-xs font-semibold">
               {lang === 'zh' ? '已仲裁' : 'Done'}
             </span>
           ) : (
-            <span className="cc-badge-warn rounded-full px-2 py-0.5 text-[10px] font-semibold">
+            <span className="cc-badge-warn rounded-full px-2 py-0.5 text-xs font-semibold">
               {lang === 'zh' ? '待裁决' : 'Pending'}
             </span>
           ),
@@ -647,9 +591,9 @@ export function MockExamView({
 
   if (subTab === 'disputes' && showDisputesTab) {
     return (
-      <div className="mx-auto max-w-5xl px-3 pb-14 pt-20 max-xl:pt-28 sm:px-6 space-y-4">
+      <div className="nw-page nw-exam-room space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="inline-flex rounded-2xl border border-[var(--line)] bg-[var(--side)]/70 p-1 text-xs">
+          <div className="inline-flex rounded-2xl border border-[var(--line)] bg-[var(--side)]/70 p-1 text-sm">
             <button
               type="button"
               onClick={() => setSubTab('exam')}
@@ -663,8 +607,8 @@ export function MockExamView({
               onClick={() => setSubTab('disputes')}
               className="rounded-xl bg-[var(--card)] px-3.5 py-1.5 font-semibold text-[var(--accent)] shadow-xs cursor-pointer"
             >
-              {lang === 'zh' ? '争议核分仲裁台' : 'Disputes'}{' '}
-              <span className="ml-1 inline-flex items-center rounded-full bg-[var(--danger-tint)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--danger)]">
+              {lang === 'zh' ? '复核争议题' : 'Disputes'}{' '}
+              <span className="ml-1 inline-flex items-center rounded-full bg-[var(--danger-tint)] px-1.5 py-0.5 font-mono text-xs text-[var(--danger)]">
                 <NumberFlow value={disputes.length} />
               </span>
             </button>
@@ -673,7 +617,7 @@ export function MockExamView({
             type="button"
             disabled={loadingDisputes}
             onClick={() => loadDisputes(null)}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-xs cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-sm cursor-pointer"
           >
             <RotateCcw className={cn('size-3.5', loadingDisputes && 'animate-spin')} />
             <span>{lang === 'zh' ? '刷新' : 'Refresh'}</span>
@@ -695,7 +639,7 @@ export function MockExamView({
               type="button"
               disabled={loadingDisputes}
               onClick={() => loadDisputes(disputeNextCursor)}
-              className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-4 py-2 text-xs font-medium cursor-pointer"
+              className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-4 py-2 text-sm font-medium cursor-pointer"
             >
               {lang === 'zh' ? '加载更多争议题' : 'Load More'}
             </button>
@@ -706,10 +650,10 @@ export function MockExamView({
           <section className="surface-card rounded-2xl p-5 space-y-3">
             <div className="flex items-start justify-between gap-2">
               <div className="space-y-1">
-                <div className="text-xs font-bold text-[var(--ink)]">
+                <div className="text-sm font-bold text-[var(--ink)]">
                   {selectedDispute.title} · {selectedDispute.chapter}
                 </div>
-                <StreamMarkdown content={selectedDispute.stem} lang={lang} className="text-xs" />
+                <StreamMarkdown content={selectedDispute.stem} lang={lang} className="text-sm" />
               </div>
               <button
                 type="button"
@@ -719,13 +663,13 @@ export function MockExamView({
                 <X className="size-4" />
               </button>
             </div>
-            <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-xs whitespace-pre-wrap">
-              <div className="mb-1 text-[10px] font-semibold text-[var(--mute)]">
+            <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 text-sm whitespace-pre-wrap">
+              <div className="mb-1 text-xs font-semibold text-[var(--mute)]">
                 {lang === 'zh' ? '学生作答' : 'Student Answer'}
               </div>
               {selectedDispute.student_answer || '—'}
               {selectedDispute.transcript ? (
-                <div className="mt-2 border-t border-[var(--line)]/60 pt-2 text-[11px] text-[var(--mute)]">
+                <div className="mt-2 border-t border-[var(--line)]/60 pt-2 text-[13px] text-[var(--mute)]">
                   OCR: {selectedDispute.transcript}
                 </div>
               ) : null}
@@ -752,7 +696,7 @@ export function MockExamView({
 
   if (restoring) {
     return (
-      <div className="flex min-h-[60vh] items-center justify-center pt-20 text-xs text-[var(--mute)]">
+      <div className="flex min-h-[60vh] items-center justify-center pt-20 text-sm text-[var(--mute)]">
         <Loader2 className="size-5 animate-spin mr-2" />
         <span>{lang === 'zh' ? '正在恢复未完成的模拟考卷...' : 'Restoring exam...'}</span>
       </div>
@@ -776,388 +720,22 @@ export function MockExamView({
     }
   };
 
-  // Setup View
   if (!exam) {
-    return (
-      <div className="mx-auto max-w-4xl overflow-x-clip px-3 pb-12 pt-20 max-xl:pt-32 sm:px-6 space-y-4">
-        <BlurFade className="flex justify-end">
-          <DirectionAwareTabs
-            layoutGroupId="mock-setup-tabs"
-            value={subTab}
-            onValueChange={setSubTab}
-            tabs={[
-              { id: 'exam', label: lang === 'zh' ? '组卷开考' : 'New Exam' },
-              {
-                id: 'disputes',
-                label: lang === 'zh' ? '争议仲裁台' : 'Disputes',
-                testId: 'mock-tab-disputes',
-              },
-            ]}
-          />
-        </BlurFade>
-
-        {recentSubmitted.length > 0 ? (
-          <BlurFade>
-            <section
-              data-testid="mock-recent-reports"
-              className="surface-card rounded-2xl p-4 sm:p-5 space-y-3"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="text-xs font-bold uppercase tracking-wider text-[var(--accent)]">
-                  {lang === 'zh'
-                    ? `最近已交卷报告 (${recentSubmitted.length})`
-                    : `Recent Submitted Reports (${recentSubmitted.length})`}
-                </h2>
-                <span className="text-[11px] text-[var(--mute)]">
-                  {lang === 'zh' ? '点击随时重看冲刺包与双评核分' : 'Reopen sprint pack & dual-grade anytime'}
-                </span>
-              </div>
-              <div className="space-y-2">
-                {recentSubmitted.slice(0, 5).map((item) => (
-                  <div
-                    key={item.exam_id}
-                    className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--line)] bg-[var(--paper)]/75 px-3.5 py-2.5 text-xs"
-                  >
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-semibold text-[var(--ink)] truncate">
-                          #{item.exam_id} {item.title}
-                        </span>
-                        <span className="rounded-full bg-[var(--tint)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent)]">
-                          {item.mode === 'closed' ? (lang === 'zh' ? '闭卷' : 'Closed') : lang === 'zh' ? '开卷' : 'Open'}
-                        </span>
-                        {(item.dispute_count ?? 0) > 0 ? (
-                          <span className="cc-badge-danger rounded-full px-1.5 py-0.5 text-[10px] font-semibold">
-                            {lang === 'zh' ? `争议 ${item.dispute_count}` : `Disputed ${item.dispute_count}`}
-                          </span>
-                        ) : null}
-                      </div>
-                      <div className="font-mono text-[10px] text-[var(--mute)]">
-                        {item.score ?? '—'} / {item.total_points}
-                        {item.submitted_at ? ` · ${item.submitted_at.slice(0, 16).replace('T', ' ')}` : ''}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      data-testid="mock-reopen-report-btn"
-                      onClick={() => handleReopenSubmitted(item.exam_id)}
-                      className="cc-press inline-flex items-center gap-1 rounded-xl border border-[var(--accent)]/40 bg-[var(--tint)] px-3 py-1.5 text-[11px] font-semibold text-[var(--accent)] hover:brightness-95 cursor-pointer shrink-0"
-                    >
-                      <FileText className="size-3" />
-                      <span>{lang === 'zh' ? '重看报告' : 'Open Report'}</span>
-                    </button>
-                  </div>
-                ))}
-              </div>
-            </section>
-          </BlurFade>
-        ) : null}
-
-        <div className="surface-card overflow-hidden rounded-[26px]">
-          <div className="relative aspect-[16/6] min-h-[168px] w-full overflow-hidden">
-            <img
-              decoding="async"
-              loading="lazy"
-              src="/assets/cover-sprint.webp"
-              alt="Mock Exam Sprint"
-              className="h-full w-full object-cover"
-            />
-            <div className="cc-mock-scrim absolute inset-0" />
-            <div className="absolute inset-0 flex flex-col justify-center p-6 sm:p-8 max-w-lg">
-              <h1 className="text-2xl font-bold tracking-tight text-[var(--ink)]">
-                {lang === 'zh' ? '蓝图闭卷模拟考场' : 'Blueprint Mock Exam'}
-              </h1>
-              <p className="mt-1.5 text-xs sm:text-sm text-[var(--mute)]">
-                {lang === 'zh'
-                  ? '支持开/闭卷锁（423 exam_locked）、手写照片答卷、双模型交叉核分与争议仲裁台。'
-                  : 'Open/closed exam lock, handwritten photo uploads, dual-model cross-grading, and dispute arbitration.'}
-              </p>
-            </div>
-          </div>
-
-          <div className="p-6 sm:p-8 space-y-6">
-            <div className="grid gap-5 sm:grid-cols-3">
-              <div className="space-y-2">
-                <label className="block text-xs font-semibold text-[var(--ink)]">
-                  {lang === 'zh' ? '考场模式 (mode)' : 'Exam Mode'}
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  {(['open', 'closed'] as const).map((m) => (
-                    <button
-                      key={m}
-                      type="button"
-                      data-testid={`mock-mode-${m}`}
-                      onClick={() => setExamMode(m)}
-                      className={cn(
-                        'inline-flex items-center justify-center gap-1 rounded-xl border py-2.5 text-xs font-semibold cursor-pointer transition-all',
-                        examMode === m
-                          ? m === 'closed'
-                            ? 'border-[var(--danger)] bg-[var(--danger-tint)] text-[var(--danger)]'
-                            : 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)]'
-                          : 'border-[var(--line)] bg-[var(--paper)] text-[var(--mute)]',
-                      )}
-                    >
-                      {m === 'closed' ? <Lock className="size-3" /> : null}
-                      <span>{m === 'open' ? (lang === 'zh' ? '开卷' : 'Open') : lang === 'zh' ? '闭卷锁' : 'Closed'}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <label className="block text-xs font-semibold text-[var(--ink)]">
-                  {lang === 'zh' ? '考试时长' : 'Duration'}
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  {[60, 90, 120].map((min) => (
-                    <button
-                      key={min}
-                      type="button"
-                      data-testid={`mock-dur-${min}`}
-                      onClick={() => setDurationMin(min)}
-                      className={cn(
-                        'rounded-xl border py-2.5 text-xs font-semibold transition-all cursor-pointer',
-                        durationMin === min
-                          ? 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)]'
-                          : 'border-[var(--line)] bg-[var(--paper)] text-[var(--ink)]',
-                      )}
-                    >
-                      {min}m
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-2">
-                <label className="block text-xs font-semibold text-[var(--ink)]">
-                  {lang === 'zh' ? '组卷方式' : 'Assembly'}
-                </label>
-                <div className="grid grid-cols-2 gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setUseBlueprint(false)}
-                    className={cn(
-                      'rounded-xl border py-2.5 text-xs font-semibold cursor-pointer',
-                      !useBlueprint
-                        ? 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)]'
-                        : 'border-[var(--line)] bg-[var(--paper)] text-[var(--mute)]',
-                    )}
-                  >
-                    {lang === 'zh' ? '智能组卷' : 'Auto'}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="mock-blueprint-toggle"
-                    onClick={() => setUseBlueprint(true)}
-                    className={cn(
-                      'rounded-xl border py-2.5 text-xs font-semibold cursor-pointer',
-                      useBlueprint
-                        ? 'border-[var(--accent)] bg-[var(--tint)] text-[var(--accent)]'
-                        : 'border-[var(--line)] bg-[var(--paper)] text-[var(--mute)]',
-                    )}
-                  >
-                    {lang === 'zh' ? '题型蓝图' : 'Blueprint'}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {examMode === 'closed' ? (
-              <div className="flex items-start gap-2 rounded-2xl border border-[var(--danger)]/40 bg-[var(--danger-tint)]/55 p-3 text-xs text-[var(--danger)]">
-                <Lock className="size-4 shrink-0 mt-0.5" />
-                <span>
-                  {lang === 'zh'
-                    ? '闭卷锁提醒：开考后本课将锁定讲义、提示、复习卡、透镜与导出（HTTP 423），交卷后自动解锁。其他课程不受影响。'
-                    : 'Closed exam locks course materials, hints, cards, lenses, and exports until submitted.'}
-                </span>
-              </div>
-            ) : null}
-
-            {!useBlueprint ? (
-              <div className="space-y-2 max-w-xs">
-                <label className="block text-xs font-semibold text-[var(--ink)]">
-                  {lang === 'zh' ? '题数上限（总分 100）' : 'Max Questions (100 pts)'}
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={100}
-                  value={count}
-                  onChange={(e) => setCount(Math.max(1, Math.min(100, Number(e.target.value) || 1)))}
-                  className="w-full rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3.5 py-2 text-sm font-mono text-[var(--ink)] focus:border-[var(--accent)] focus:outline-none"
-                />
-              </div>
-            ) : (
-              <div
-                data-testid="mock-blueprint-editor"
-                className="rounded-2xl border border-[var(--line)] bg-[var(--paper)]/75 p-4 space-y-3 text-xs"
-              >
-                <div className="flex items-center justify-between">
-                  <span className="font-semibold text-[var(--ink)] flex items-center gap-1.5">
-                    <Layers className="size-3.5 text-[var(--accent)]" />
-                    <span>{lang === 'zh' ? '蓝图配比 (正整数严格校验)' : 'Blueprint (strict integer validation)'}</span>
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setBlueprintRows((prev) => [...prev, { type: 'short', count: '1', points: '10' }])
-                    }
-                    className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--card)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] hover:border-[var(--accent)] cursor-pointer"
-                  >
-                    <Plus className="size-3" />
-                    <span>{lang === 'zh' ? '添加题型组' : 'Add Group'}</span>
-                  </button>
-                </div>
-
-                <div className="space-y-2">
-                  {blueprintRows.map((g, idx) => (
-                    <div key={idx} className="grid grid-cols-[1fr_92px_104px_36px] gap-2 items-center">
-                      <select
-                        value={g.type}
-                        onChange={(e) =>
-                          setBlueprintRows((prev) =>
-                            prev.map((row, i) =>
-                              i === idx ? { ...row, type: e.target.value as QuestionKind } : row,
-                            ),
-                          )
-                        }
-                        className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-2 text-xs text-[var(--ink)]"
-                      >
-                        {(['choice', 'calculation', 'short'] as QuestionKind[]).map((k) => (
-                          <option key={k} value={k}>
-                            {lang === 'zh' ? `${QUESTION_KIND_META[k].zh} (${k})` : QUESTION_KIND_META[k].en}
-                          </option>
-                        ))}
-                      </select>
-                      <label className="flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--card)] px-2 py-1.5">
-                        <span className="text-[10px] text-[var(--mute)]">{lang === 'zh' ? '题' : '#'}</span>
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          value={g.count}
-                          onChange={(e) =>
-                            setBlueprintRows((prev) =>
-                              prev.map((row, i) => (i === idx ? { ...row, count: e.target.value } : row)),
-                            )
-                          }
-                          className="w-full bg-transparent font-mono text-xs text-[var(--ink)] focus:outline-none"
-                        />
-                      </label>
-                      <label className="flex items-center gap-1 rounded-xl border border-[var(--line)] bg-[var(--card)] px-2 py-1.5">
-                        <span className="text-[10px] text-[var(--mute)]">{lang === 'zh' ? '分/题' : 'pts'}</span>
-                        <input
-                          type="text"
-                          inputMode="numeric"
-                          value={g.points}
-                          onChange={(e) =>
-                            setBlueprintRows((prev) =>
-                              prev.map((row, i) => (i === idx ? { ...row, points: e.target.value } : row)),
-                            )
-                          }
-                          className="w-full bg-transparent font-mono text-xs text-[var(--ink)] focus:outline-none"
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        disabled={blueprintRows.length <= 1}
-                        onClick={() => setBlueprintRows((prev) => prev.filter((_, i) => i !== idx))}
-                        className="inline-flex size-8 items-center justify-center rounded-lg text-[var(--mute)] hover:text-[var(--danger)] cursor-pointer disabled:opacity-30"
-                      >
-                        <Trash2 className="size-3.5" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-
-                {!bpValidation.valid ? (
-                  <div className="rounded-xl border border-[var(--danger)]/40 bg-[var(--danger-tint)]/55 px-3 py-2 text-[11px] text-[var(--danger)]">
-                    {bpValidation.errors.join(' · ')}
-                  </div>
-                ) : null}
-
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)]/70 pt-2.5">
-                  <span
-                    className={cn(
-                      'font-mono font-semibold',
-                      bpValidation.valid ? 'text-[var(--good)]' : 'text-[var(--danger)]',
-                    )}
-                  >
-                    {lang === 'zh'
-                      ? `合计 ${bpValidation.totalCount} 题 · 总分 ${bpValidation.totalPoints} 分`
-                      : `Total: ${bpValidation.totalCount} items · ${bpValidation.totalPoints} pts`}
-                  </span>
-                  <span className="text-[11px] text-[var(--mute)]">
-                    {lang === 'zh'
-                      ? '指定蓝图缺题返回 404，绝不静默截断或改型'
-                      : 'Strict match — no silent rounding'}
-                  </span>
-                </div>
-              </div>
-            )}
-
-            <div className="flex flex-col gap-2.5 text-xs">
-              <label className="flex items-center gap-2.5 text-[var(--ink)] cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={dualGrade}
-                  onChange={(e) => setDualGrade(e.target.checked)}
-                  className="size-4 rounded"
-                />
-                <span>
-                  {lang === 'zh'
-                    ? '启用双模型交叉核分 (dual_grade:true · 分差 >20% 自动标红并进争议台)'
-                    : 'Enable dual-model cross-grading (flags disputes >20%)'}
-                </span>
-              </label>
-
-              <label className="flex items-center gap-2.5 text-[var(--mute)] cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  checked={allowModelSupplement}
-                  onChange={(e) => setAllowModelSupplement(e.target.checked)}
-                  disabled={!isOnlineModel}
-                  className="size-4 rounded"
-                />
-                <span>
-                  {isOnlineModel
-                    ? lang === 'zh'
-                      ? '题库不足时允许已配置模型按缺口补充 ⚠️ 标记题'
-                      : 'Allow configured model to supplement missing ⚠️ questions'
-                    : lang === 'zh'
-                      ? '当前离线模式，使用本地题库极速组卷'
-                      : 'Offline mode — local question bank assembly'}
-                </span>
-              </label>
-            </div>
-
-            <div className="flex justify-end">
-              <Magnetic>
-                <button
-                  type="button"
-                  data-testid="mock-create-btn"
-                  disabled={creating || (useBlueprint && !bpValidation.valid)}
-                  onClick={handleCreateExam}
-                  className="cc-press inline-flex items-center gap-2 rounded-2xl bg-[var(--solid)] px-6 py-3 text-sm font-semibold text-[var(--solid-ink)] shadow-sm hover:brightness-110 transition-all cursor-pointer disabled:opacity-60"
-                >
-                  {creating ? <Loader2 className="size-4 animate-spin" /> : <Play className="size-4" />}
-                  <span>{lang === 'zh' ? '开始模拟考试' : 'Start Mock Exam'}</span>
-                </button>
-              </Magnetic>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
+    return <ExamSetup course={course} lang={lang} creating={creating} modelAvailable={reasoningEnabled} dualAvailable={dualAvailable}
+      recent={recentSubmitted} onOpen={handleReopenSubmitted} onDisputes={() => setSubTab('disputes')}
+      onCreate={handleCreateExam} />;
   }
 
   // Submitted Report View + Sprint Pack + Cross-Grade Diff
   if (exam.status === 'submitted' && exam.report) {
     const report = exam.report;
+    const ratio = (report.score ?? 0) / Math.max(1, report.total_points);
+    const tone = ratio >= .8 ? 'good' : ratio >= .6 ? 'warn' : 'danger';
     const sprintPack = report.sprint_pack ?? [];
     return (
       <div
         data-testid="mock-report"
-        className="mx-auto max-w-5xl px-3 pb-14 pt-20 max-xl:pt-28 sm:px-6 space-y-5 cc-reading-prose"
+        className="nw-page nw-exam-room space-y-5 cc-reading-prose"
       >
         <BlurFade>
           <section className="surface-card rounded-2xl p-6 flex flex-wrap items-center justify-between gap-4">
@@ -1166,18 +744,18 @@ export function MockExamView({
                 value={report.score ?? 0}
                 max={Math.max(1, report.total_points ?? 100)}
                 size="lg"
-                tone={(report.score ?? 0) >= 80 ? 'good' : (report.score ?? 0) >= 60 ? 'warn' : 'danger'}
+                tone={tone}
               />
               <div>
-                <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-[var(--mute)]">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-[var(--mute)]">
                   <span>{exam.title}</span>
                   {(report.cross_graded_items ?? 0) > 0 ? (
-                    <span className="cc-badge-accent rounded-full px-2 py-0.5 text-[10px]">
+                    <span className="cc-badge-accent rounded-full px-2 py-0.5 text-xs">
                       {lang === 'zh' ? `双评 ${report.cross_graded_items} 题` : `${report.cross_graded_items} cross-graded`}
                     </span>
                   ) : null}
                   {(report.dispute_count ?? 0) > 0 ? (
-                    <span className="cc-badge-danger rounded-full px-2 py-0.5 text-[10px]">
+                    <span className="cc-badge-danger rounded-full px-2 py-0.5 text-xs">
                       {lang === 'zh' ? `争议 ${report.dispute_count} 题` : `${report.dispute_count} disputed`}
                     </span>
                   ) : null}
@@ -1185,9 +763,9 @@ export function MockExamView({
                 <div className="mt-1 flex items-baseline gap-2">
                   <span
                     data-testid="mock-final-score"
-                    className="text-4xl font-extrabold tabular-nums text-[var(--accent)]"
+                    className="text-4xl font-extrabold tabular-nums text-[var(--ink)]"
                   >
-                    {report.score}
+                    {report.score != null ? <NumberFlow value={report.score} /> : '—'}
                   </span>
                   <span className="text-sm font-medium text-[var(--mute)]">/ {report.total_points}</span>
                 </div>
@@ -1200,22 +778,22 @@ export function MockExamView({
                 type="button"
                 onClick={onJumpToFsrs}
                 data-testid="mock-fsrs-reflow"
-                className="inline-flex items-center gap-2 rounded-2xl border border-[var(--warn)]/40 bg-[var(--warn-tint)] px-3.5 py-2 text-xs font-medium text-[var(--warn)] cursor-pointer hover:brightness-95"
+                className="inline-flex items-center gap-2 rounded-2xl border border-[var(--warn)]/40 bg-[var(--warn-tint)] px-3.5 py-2 text-sm font-medium text-[var(--warn)] cursor-pointer hover:brightness-95"
               >
                 <Sparkles className="size-4 shrink-0" />
                 <span>
                   {lang === 'zh'
-                    ? `已回流 ${report.review_count} 题至 FSRS →`
-                    : `${report.review_count} item(s) reflowed →`}
+                    ? `已加入复习 ${report.review_count} 题 →`
+                    : `${report.review_count} added to review →`}
                 </span>
               </button>
             ) : null}
             <button
               type="button"
               onClick={() => setSubTab('disputes')}
-              className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-3.5 py-2 text-xs font-medium text-[var(--ink)] cursor-pointer"
+              className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-3.5 py-2 text-sm font-medium text-[var(--ink)] cursor-pointer"
             >
-              {lang === 'zh' ? '争议仲裁台' : 'Disputes'}
+              {lang === 'zh' ? '复核争议题' : 'Disputes'}
             </button>
             <button
               type="button"
@@ -1224,7 +802,7 @@ export function MockExamView({
                 setExam(null);
                 onExamStateChanged(null);
               }}
-              className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-4 py-2 text-xs font-semibold text-[var(--ink)] hover:border-[var(--accent)] cursor-pointer"
+              className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-4 py-2 text-sm font-semibold text-[var(--ink)] hover:border-[var(--accent)] cursor-pointer"
             >
               {lang === 'zh' ? '再考一场' : 'New Mock Exam'}
             </button>
@@ -1242,7 +820,7 @@ export function MockExamView({
               const pct = Math.round(stat.rate * 100);
               return (
                 <div key={ch} className="space-y-1">
-                  <div className="flex items-center justify-between text-xs">
+                  <div className="flex items-center justify-between text-sm">
                     <span className="truncate text-[var(--ink)]">{ch}</span>
                     <span className="font-mono text-[var(--mute)]">
                       {stat.score}/{stat.total_points} ({pct}%)
@@ -1263,7 +841,7 @@ export function MockExamView({
               {lang === 'zh' ? '本次错因分布' : 'Mistake Breakdown'}
             </h3>
             {Object.keys(report.mistake_counts).length === 0 ? (
-              <p className="text-xs text-[var(--good)]">
+              <p className="text-sm text-[var(--good)]">
                 {lang === 'zh' ? '本次未触发错因记录，继续保持！' : 'No mistakes tagged in this session.'}
               </p>
             ) : (
@@ -1271,7 +849,7 @@ export function MockExamView({
                 {Object.entries(report.mistake_counts).map(([tag, cnt]) => (
                   <span
                     key={tag}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--warn)]/40 bg-[var(--warn-tint)] px-3 py-1 text-xs font-medium text-[var(--warn)]"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--warn)]/40 bg-[var(--warn-tint)] px-3 py-1 text-sm font-medium text-[var(--warn)]"
                   >
                     <span>{mistakeTagLabel(tag, lang)}</span>
                     <span className="font-mono font-bold">×{cnt}</span>
@@ -1298,7 +876,7 @@ export function MockExamView({
                 key={sp.item_id}
                 className="surface-card rounded-2xl border-l-4 border-l-[var(--danger)] p-5 space-y-3"
               >
-                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-sm">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="rounded-full bg-[var(--danger-tint)] px-2.5 py-0.5 font-mono font-bold text-[var(--danger)]">
                       −{sp.lost_points} {lang === 'zh' ? '分' : 'pts'}
@@ -1309,7 +887,7 @@ export function MockExamView({
                       </span>
                     ) : null}
                     {sp.card_id ? (
-                      <span className="rounded-full bg-[var(--tint)] px-2 py-0.5 font-mono text-[10px] text-[var(--accent)]">
+                      <span className="rounded-full bg-[var(--tint)] px-2 py-0.5 font-mono text-xs text-[var(--accent)]">
                         FSRS #{sp.card_id}
                       </span>
                     ) : null}
@@ -1319,7 +897,7 @@ export function MockExamView({
                       <button
                         type="button"
                         onClick={() => onJumpToConcept(sp.concept_id!)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[11px] font-medium text-[var(--accent)] hover:border-[var(--accent)] cursor-pointer"
+                        className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2.5 py-1 text-[13px] font-medium text-[var(--accent)] hover:border-[var(--accent)] cursor-pointer"
                       >
                         <BookOpen className="size-3" />
                         <span>{lang === 'zh' ? '回精讲补漏' : 'Review Concept'}</span>
@@ -1329,7 +907,7 @@ export function MockExamView({
                 </div>
 
                 {sp.missed.length > 0 ? (
-                  <div className="space-y-1 text-xs text-[var(--danger)]">
+                  <div className="space-y-1 text-sm text-[var(--danger)]">
                     {sp.missed.map((m, mi) => (
                       <div key={mi}>{m}</div>
                     ))}
@@ -1338,7 +916,7 @@ export function MockExamView({
 
                 {sp.comparison.length > 0 ? (
                   <div className="overflow-x-auto rounded-xl border border-[var(--line)]">
-                    <table className="w-full min-w-[440px] border-collapse text-xs">
+                    <table className="w-full min-w-[440px] border-collapse text-sm">
                       <thead>
                         <tr className="bg-[var(--side)]/70">
                           <th className="border-b border-[var(--line)] px-3 py-2 text-left font-semibold text-[var(--ink)]">
@@ -1364,13 +942,13 @@ export function MockExamView({
                                 <button
                                   type="button"
                                   onClick={() => onOpenPage(row.page_id!, row.cite)}
-                                  className="inline-flex items-center gap-1 rounded-full bg-[var(--tint)] px-2 py-0.5 font-mono text-[10px] text-[var(--accent)] hover:brightness-95 cursor-pointer whitespace-nowrap"
+                                  className="inline-flex items-center gap-1 rounded-full bg-[var(--tint)] px-2 py-0.5 font-mono text-xs text-[var(--accent)] hover:brightness-95 cursor-pointer whitespace-nowrap"
                                 >
                                   <FileText className="size-2.5" />
                                   <span>{row.cite}</span>
                                 </button>
                               ) : (
-                                <span className="text-[10px] text-[var(--mute)]">—</span>
+                                <span className="text-xs text-[var(--mute)]">—</span>
                               )}
                             </td>
                           </tr>
@@ -1381,7 +959,7 @@ export function MockExamView({
                 ) : null}
 
                 {sp.retry ? (
-                  <div className="rounded-xl bg-[var(--good-tint)]/55 border border-[var(--good)]/30 px-3 py-2 text-xs text-[var(--good)]">
+                  <div className="rounded-xl bg-[var(--good-tint)]/55 border border-[var(--good)]/30 px-3 py-2 text-sm text-[var(--good)]">
                     <span className="font-semibold mr-1">{lang === 'zh' ? '重练建议：' : 'Retry tip:'}</span>
                     {sp.retry}
                   </div>
@@ -1404,12 +982,12 @@ export function MockExamView({
               className="surface-card rounded-2xl p-5 space-y-3"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2 text-sm">
                   <span className="rounded-lg bg-[var(--side)] px-2 py-0.5 font-mono font-bold text-[var(--ink)]">
                     #{item.position}
                   </span>
                   {item.type ? (
-                    <span className="rounded-full bg-[var(--tint)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
+                    <span className="rounded-full bg-[var(--tint)] px-2 py-0.5 text-xs font-semibold text-[var(--accent)]">
                       {lang === 'zh' ? QUESTION_KIND_META[item.type].zh : QUESTION_KIND_META[item.type].en}
                     </span>
                   ) : null}
@@ -1435,7 +1013,7 @@ export function MockExamView({
                           conceptId: item.concept_id,
                         })
                       }
-                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] px-2 py-0.5 text-[10px] text-[var(--accent)] hover:border-[var(--accent)] cursor-pointer"
+                      className="inline-flex items-center gap-1 rounded-lg border border-[var(--line)] px-2 py-0.5 text-xs text-[var(--accent)] hover:border-[var(--accent)] cursor-pointer"
                     >
                       <Sparkles className="size-2.5" />
                       <span>{lang === 'zh' ? '透镜逆拆' : 'Lens'}</span>
@@ -1476,7 +1054,7 @@ export function MockExamView({
                 </div>
               ) : null}
 
-              <div className="grid gap-2 sm:grid-cols-2 text-xs">
+              <div className="grid gap-2 sm:grid-cols-2 text-sm">
                 <div className="rounded-xl border border-[var(--line)] bg-[var(--paper)] p-3 space-y-1">
                   <div className="font-semibold text-[var(--mute)]">
                     {lang === 'zh' ? '你的作答' : 'Your Answer'}
@@ -1485,7 +1063,7 @@ export function MockExamView({
                     {item.student_answer || (lang === 'zh' ? '（未作答）' : '(Blank)')}
                   </div>
                   {item.transcript ? (
-                    <div className="border-t border-[var(--line)]/60 pt-1 text-[11px] text-[var(--mute)]">
+                    <div className="border-t border-[var(--line)]/60 pt-1 text-[13px] text-[var(--mute)]">
                       OCR: {item.transcript}
                     </div>
                   ) : null}
@@ -1516,7 +1094,7 @@ export function MockExamView({
                     <div
                       key={ri}
                       className={cn(
-                        'flex items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-xs',
+                        'flex items-center justify-between gap-2 rounded-xl px-3 py-1.5 text-sm',
                         r.hit
                           ? 'bg-[var(--good-tint)]/60 text-[var(--good)]'
                           : 'bg-[var(--danger-tint)]/60 text-[var(--danger)]',
@@ -1535,7 +1113,7 @@ export function MockExamView({
               ) : null}
 
               {item.analysis ? (
-                <div className="rounded-xl bg-[var(--side)]/55 px-3.5 py-2.5 text-xs text-[var(--mute)]">
+                <div className="rounded-xl bg-[var(--side)]/55 px-3.5 py-2.5 text-sm text-[var(--mute)]">
                   <StreamMarkdown content={item.analysis} lang={lang} />
                 </div>
               ) : null}
@@ -1562,18 +1140,18 @@ export function MockExamView({
   return (
     <div
       data-testid="mock-active-exam"
-      className="mx-auto max-w-5xl px-3 pb-14 pt-20 max-xl:pt-28 sm:px-6 space-y-4"
+      className="nw-page nw-exam-room space-y-4"
     >
       <div className="surface-card flex flex-wrap items-center justify-between gap-3 rounded-2xl px-4 py-3">
         <div className="flex flex-wrap items-center gap-3">
           {exam.mode === 'closed' ? (
-            <span className="cc-badge-danger inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-semibold">
+            <span className="cc-badge-danger inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold">
               <Lock className="size-3" />
               <span>{lang === 'zh' ? '闭卷锁' : 'Closed'}</span>
             </span>
           ) : null}
-          <MockClock onTimeout={onTimeout} />
-          <div className="text-xs text-[var(--mute)]">
+          <ExamDeadline onTimeout={onTimeout} />
+          <div className="text-sm text-[var(--mute)]">
             <span className="font-semibold text-[var(--ink)]"><DraftSlot store={drafts.filled}>{filled =>
               exam.items.filter(it => filled.has(it.item_id) || it.media_id).length
             }</DraftSlot></span>/{exam.items.length}{' '}
@@ -1583,7 +1161,7 @@ export function MockExamView({
             <span
               data-testid="mock-sync-rev"
               className={cn(
-                'inline-flex items-center gap-1 text-[11px] font-mono',
+                'inline-flex items-center gap-1 text-[13px] font-mono',
                 hasAnyUnsynced ? 'text-[var(--danger)] font-bold' : 'text-[var(--mute)]',
               )}
             >
@@ -1597,7 +1175,7 @@ export function MockExamView({
               <span>
                 {hasAnyUnsynced
                   ? lang === 'zh' ? `${failedItems.size} 题未同步` : `${failedItems.size} unsynced`
-                  : <DraftSlot store={drafts.revision}>{rev => `rev ${rev}`}</DraftSlot>}
+                  : <DraftSlot store={drafts.revision}>{rev => <span title={'rev ' + rev}>{pending > 0 ? (lang === 'zh' ? '保存中…' : 'Saving…') : lang === 'zh' ? '已保存' : 'Saved'}</span>}</DraftSlot>}
               </span>
             </span>
           )}</DraftSlot>
@@ -1610,38 +1188,41 @@ export function MockExamView({
                 type="button"
                 disabled={pending > 0}
                 onClick={handleRetryFailedSaves}
-                className="cc-badge-warn rounded-xl px-3 py-1.5 text-[11px] font-semibold cursor-pointer"
+                className="cc-badge-warn rounded-xl px-3 py-1.5 text-[13px] font-semibold cursor-pointer"
               >
                 {lang === 'zh' ? '重试保存' : 'Retry Save'}
               </button>
             )}</DraftSlot>
           ) : null}
-          <label className="hidden sm:inline-flex items-center gap-1 text-[11px] text-[var(--mute)] cursor-pointer">
-            <input
-              type="checkbox"
-              checked={dualGrade}
-              onChange={(e) => setDualGrade(e.target.checked)}
-            />
-            <span>{lang === 'zh' ? '双评' : 'Dual'}</span>
-          </label>
-          {isOnlineModel ? (
+          {reasoningEnabled || lightEnabled ? (
             <select
               aria-label={lang === 'zh' ? '批改方式' : 'Grading tier'}
-              value={modelGradeTier}
-              onChange={(e) => setModelGradeTier(e.target.value as 'local' | 'core' | 'light')}
-              className="rounded-xl border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-[11px] text-[var(--ink)]"
+              data-testid="mock-grading-tier"
+              value={tier}
+              disabled={submitting}
+              onChange={e => {
+                setModelGradeTier(e.target.value as GradingTier);
+                if (e.target.value === 'local') setDualGrade(false);
+              }}
+              className="rounded-xl border border-[var(--line)] bg-[var(--paper)] px-2 py-1.5 text-[13px] text-[var(--ink)]"
             >
               <option value="local">{lang === 'zh' ? '本地批改' : 'Local'}</option>
-              <option value="light">{lang === 'zh' ? '轻量模型' : 'Light'}</option>
-              <option value="core">{lang === 'zh' ? '主模型' : 'Core'}</option>
+              {lightEnabled && <option value="light">{lang === 'zh' ? '轻量模型' : 'Light'}</option>}
+              {reasoningEnabled && <option value="core">{lang === 'zh' ? '推理模型' : 'Reasoning'}</option>}
             </select>
           ) : null}
-          {textOnlyFallback ? (
+          {dualAvailable && tier !== 'local' && (
+            <label className="inline-flex items-center gap-1 text-[13px] text-[var(--mute)] cursor-pointer">
+              <input type="checkbox" disabled={submitting} checked={dual} onChange={e => setDualGrade(e.target.checked)} />
+              <span>{lang === 'zh' ? '模型双评' : 'Dual grading'}</span>
+            </label>
+          )}
+          {textOnlyFallback && !textOnly ? (
             <button
               type="button"
               disabled={submitting || hasAnyUnsynced}
               onClick={() => handleSubmitExam({ textOnly: true })}
-              className="cc-badge-warn inline-flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold cursor-pointer disabled:opacity-50"
+              className="cc-badge-warn inline-flex items-center gap-1 rounded-xl px-3 py-2 text-sm font-semibold cursor-pointer disabled:opacity-50"
             >
               <span>{lang === 'zh' ? '仅按文字交卷' : 'Text-Only Submit'}</span>
             </button>
@@ -1651,13 +1232,40 @@ export function MockExamView({
             data-testid="mock-submit-btn"
             disabled={submitting || hasAnyUnsynced}
             onClick={() => handleSubmitExam()}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--solid)] px-4 py-2 text-xs sm:text-sm font-semibold text-[var(--solid-ink)] hover:brightness-110 cursor-pointer disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-[var(--solid)] px-4 py-2 text-sm sm:text-sm font-semibold text-[var(--solid-ink)] hover:brightness-110 cursor-pointer disabled:opacity-50"
           >
-            {submitting ? <Loader2 className="size-4 animate-spin" /> : <Send className="size-4" />}
-            <span>{lang === 'zh' ? '立即交卷' : 'Submit Exam'}</span>
+            <span>{hasPhoto && textOnly
+              ? lang === 'zh' ? '仅按文字交卷' : 'Submit typed text only'
+              : lang === 'zh' ? '立即交卷' : 'Submit Exam'}</span>
           </button>
         </div>
       </div>
+
+      {(tier !== 'local' || hasPhoto) && (
+        <div className="nw-notice space-y-2 break-words" data-testid="mock-sharing-options">
+          {hasPhoto && settings && canReadScans(settings) && (
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" data-testid="mock-read-photos" disabled={submitting}
+                checked={!textOnly} onChange={e => setReadPhotos(e.target.checked)} />
+              <span>{lang === 'zh'
+                ? `交卷时将本卷手写照片发给 ${destination(settings, 'vision', lang)} 转写`
+                : `Transcribe this paper’s photos with ${destination(settings, 'vision', lang)} on submission`}</span>
+            </label>
+          )}
+          {hasPhoto && textOnly && <p>{lang === 'zh'
+            ? '手写照片只保存在本机，不参与本次核分。到时自动交卷也只核对输入的文字。'
+            : 'Photos stay on this device. Only typed answers count, including on timed submission.'}</p>}
+          {tier !== 'local' && settings && <p>{lang === 'zh'
+            ? '交卷时将题目、评分依据和作答发送到 '
+            : 'Submission sends questions, grading criteria and answers to '}
+            {destination(settings, tier === 'core' ? 'reasoning' : 'light', lang)}
+            {dual && ' + ' + destination(settings, 'auxiliary', lang)}
+          </p>}
+          {tier === 'local' && !textOnly && <p>{lang === 'zh'
+            ? '转写后在本机核分，不调用评分模型。'
+            : 'After transcription, grading runs locally without a model.'}</p>}
+        </div>
+      )}
 
       {/* Answer Sheet Strip */}
       <DraftSlot store={drafts.filled}>{filled => (
@@ -1673,7 +1281,7 @@ export function MockExamView({
                 data-testid={`mock-sheet-btn-${idx + 1}`}
                 onClick={() => setActiveIdx(idx)}
                 className={cn(
-                  'relative flex size-9 items-center justify-center rounded-xl border font-mono text-xs font-semibold transition-all cursor-pointer',
+                  'relative flex size-9 items-center justify-center rounded-xl border font-mono text-sm font-semibold transition-all cursor-pointer',
                   failed
                     ? 'border-[var(--danger)] bg-[var(--danger-tint)] text-[var(--danger)]'
                     : active
@@ -1699,13 +1307,13 @@ export function MockExamView({
       {/* Active Question Card */}
       {currentItem ? (
         <section className="surface-card rounded-2xl p-5 sm:p-6 space-y-4">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--mute)]">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-[var(--mute)]">
             <div className="flex items-center gap-2">
               <span className="rounded-lg bg-[var(--side)] px-2.5 py-0.5 font-mono font-bold text-[var(--ink)]">
                 Q{currentItem.position}
               </span>
               {currentItem.type ? (
-                <span className="rounded-full bg-[var(--tint)] px-2 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
+                <span className="rounded-full bg-[var(--tint)] px-2 py-0.5 text-xs font-semibold text-[var(--accent)]">
                   {lang === 'zh' ? QUESTION_KIND_META[currentItem.type].zh : QUESTION_KIND_META[currentItem.type].en}
                 </span>
               ) : null}
@@ -1758,7 +1366,7 @@ export function MockExamView({
                 rows={4}
                 value={answer}
                 onChange={(e) => enqueueSave(currentItem.item_id, { student_answer: e.target.value })}
-                placeholder={lang === 'zh' ? '输入作答（自动串行保存 revision）...' : 'Type your answer (auto-saved)...'}
+            placeholder={lang === 'zh' ? '输入作答，自动保存…' : 'Type your answer (auto-saved)…'}
                 className={cn(
                   'w-full rounded-xl border bg-[var(--paper)] p-3.5 text-sm text-[var(--ink)] focus:outline-none',
                   answer.length > MAX_ANSWER_LEN || currentFailedMsg
@@ -1766,14 +1374,14 @@ export function MockExamView({
                     : 'border-[var(--line)] focus:border-[var(--accent)]',
                 )}
               />
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[13px]">
                 {currentFailedMsg ? (
                   <span className="text-[var(--danger)] font-semibold">
                     {lang === 'zh' ? `未同步：${currentFailedMsg}` : `Unsynced: ${currentFailedMsg}`}
                   </span>
                 ) : (
                   <span className="text-[var(--mute)]">
-                    {lang === 'zh' ? '支持文字与手写照片共存' : 'Text and handwriting photo can coexist'}
+                {lang === 'zh' ? '上传照片只在本机保存。交卷前可单独授权识图。' : 'Photos stay local unless you enable transcription.'}
                   </span>
                 )}
                 <span
@@ -1801,7 +1409,7 @@ export function MockExamView({
               onReject={(msg) => toast.error(msg)}
               className="flex-1 min-w-[200px]"
             >
-              <div className="flex items-center gap-2 text-xs text-[var(--mute)]">
+              <div className="flex items-center gap-2 text-sm text-[var(--mute)]">
                 {uploadingPhotoId === currentItem.item_id ? (
                   <Loader2 className="size-4 animate-spin text-[var(--accent)]" />
                 ) : (
@@ -1838,7 +1446,7 @@ export function MockExamView({
                 <button
                   type="button"
                   onClick={() => enqueueSave(currentItem.item_id, { media_id: null })}
-                  className="rounded-lg border border-[var(--line)] px-2.5 py-1 text-[11px] text-[var(--danger)] hover:bg-[var(--danger-tint)] cursor-pointer"
+                  className="rounded-lg border border-[var(--line)] px-2.5 py-1 text-[13px] text-[var(--danger)] hover:bg-[var(--danger-tint)] cursor-pointer"
                 >
                   {lang === 'zh' ? '清除照片' : 'Clear'}
                 </button>
@@ -1853,7 +1461,7 @@ export function MockExamView({
                 data-testid="mock-flag-btn"
                 onClick={() => enqueueSave(currentItem.item_id, { flagged: !currentItem.flagged })}
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium cursor-pointer',
+                  'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-sm font-medium cursor-pointer',
                   currentItem.flagged
                     ? 'border-[var(--warn)] bg-[var(--warn-tint)] text-[var(--warn)] font-semibold'
                     : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)]',
@@ -1867,7 +1475,7 @@ export function MockExamView({
                 data-testid="mock-guess-btn"
                 onClick={() => enqueueSave(currentItem.item_id, { guessed: !currentItem.guessed })}
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium cursor-pointer',
+                  'inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-sm font-medium cursor-pointer',
                   currentItem.guessed
                     ? 'border-[var(--danger)] bg-[var(--danger-tint)] text-[var(--danger)] font-semibold'
                     : 'border-[var(--line)] bg-[var(--card)] text-[var(--mute)]',
@@ -1881,7 +1489,7 @@ export function MockExamView({
                 onChange={(e) =>
                   enqueueSave(currentItem.item_id, { mistake_tag: e.target.value as MistakeTag | '' })
                 }
-                className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-2.5 py-1.5 text-xs text-[var(--ink)]"
+                className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-2.5 py-1.5 text-sm text-[var(--ink)]"
               >
                 <option value="">{lang === 'zh' ? '预标错因（可选）' : 'Pre-tag mistake'}</option>
                 {MISTAKE_TAGS.map((t) => (
@@ -1897,7 +1505,7 @@ export function MockExamView({
                 type="button"
                 disabled={activeIdx <= 0}
                 onClick={() => setActiveIdx((i) => Math.max(0, i - 1))}
-                className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-xs text-[var(--ink)] cursor-pointer disabled:opacity-40"
+                className="rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-sm text-[var(--ink)] cursor-pointer disabled:opacity-40"
               >
                 {lang === 'zh' ? '上一题' : 'Prev'}
               </button>
@@ -1905,7 +1513,7 @@ export function MockExamView({
                 type="button"
                 disabled={activeIdx >= exam.items.length - 1}
                 onClick={() => setActiveIdx((i) => Math.min(exam.items.length - 1, i + 1))}
-                className="rounded-xl bg-[var(--solid)] px-3.5 py-1.5 text-xs font-semibold text-[var(--solid-ink)] cursor-pointer disabled:opacity-40"
+                className="rounded-xl bg-[var(--solid)] px-3.5 py-1.5 text-sm font-semibold text-[var(--solid-ink)] cursor-pointer disabled:opacity-40"
               >
                 {lang === 'zh' ? '下一题' : 'Next'}
               </button>
