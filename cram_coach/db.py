@@ -1,47 +1,30 @@
 import sqlite3
-from contextlib import closing, contextmanager
-from datetime import date, timedelta
-import os
+from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 from threading import Lock
 import tomllib
 
-DEFAULT = Path.home() / ".cram-coach"
+from . import lexical, time_machine
+
+
+def default_data_dir(home=None):
+    """Continue an existing library in place. Never move or merge personal files."""
+    home = Path.home() if home is None else Path(home)
+    current = home / ".naiwa-coach"
+    previous = home / ".cram-coach"
+    if previous.is_dir() and not (current / "study.sqlite").is_file():
+        return previous
+    return current
+
+
+DEFAULT = default_data_dir()
 VERSION = 5
 _journal_lock = Lock()
 _migrated = {}
 
 
-def daily_backup(db, data, today):
-    """Publish a complete database once per local day, including WAL changes."""
-    try:
-        folder = data / "backups"
-        folder.mkdir(mode=0o700, exist_ok=True)
-        target = folder / f"study-{today}.sqlite"
-        if not target.exists():
-            with NamedTemporaryFile(dir=folder, delete=False) as tmp:
-                staging = Path(tmp.name)
-            try:
-                with closing(sqlite3.connect(staging)) as dest:
-                    db.backup(dest)
-                # Atomic create-if-absent across simultaneous CLI/server startups.
-                if os.name == "nt":
-                    staging.rename(target)
-                else:
-                    os.link(staging, target)
-            finally:
-                staging.unlink(missing_ok=True)
-        for path in folder.glob("study-????-??-??.sqlite"):
-            try:
-                day = date.fromisoformat(path.stem[6:])
-            except ValueError:
-                continue
-            if day <= today - timedelta(days=7) and path.name == f"study-{day}.sqlite":
-                path.unlink(missing_ok=True)
-    except Exception:
-        # Backup failures (e.g. read-only media or full disk) never block study.
-        pass
+daily_backup = time_machine.daily_backup
 
 
 def config(data):
@@ -57,6 +40,7 @@ def connect(data=DEFAULT, *, check_same_thread=True):
     db = sqlite3.connect(path, timeout=30, check_same_thread=check_same_thread)
     db.row_factory = sqlite3.Row
     try:
+        lexical.register(db)
         stat = path.stat()
         today = date.today()
         identity = (
@@ -76,16 +60,22 @@ def connect(data=DEFAULT, *, check_same_thread=True):
                         version < VERSION
                         or not _has_lifecycle(db)
                         or not db.execute(
-                            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='t0_events_by_question'"
+                            "SELECT 1 FROM pragma_table_info('attempts') WHERE name='assisted'"
                         ).fetchone()
+                        or db.execute(
+                            """SELECT count(*) FROM sqlite_master
+                               WHERE (type='table' AND name IN ('course_trash','srs_parameters','page_fts'))
+                                  OR (type='index' AND name='t0_events_by_question')"""
+                        ).fetchone()[0] != 4
                     ):
                         with db:
                             db.execute("BEGIN IMMEDIATE")
                             migrate(db)
-                    daily_backup(db, data, today)
                     if len(_migrated) >= 512:
                         _migrated.pop(next(iter(_migrated)))
                     _migrated[data] = identity
+        if time_machine.due(data, today):
+            daily_backup(db, data, today)
         for pragma in (
             "synchronous=NORMAL",
             "temp_store=MEMORY",
@@ -103,7 +93,7 @@ class ConnectionPool:
     """Server-owned idle handles. A request exclusively leases one at a time."""
 
     def __init__(self, data, capacity=8):
-        self.data = data
+        self.data = Path(data).expanduser().resolve()
         self.capacity = capacity
         self._lock = Lock()
         self._idle = []
@@ -115,6 +105,10 @@ class ConnectionPool:
         if db is None:
             db = connect(self.data, check_same_thread=False)
         try:
+            # A long-running server can reuse the same connection across midnight.
+            today = date.today()
+            if time_machine.due(self.data, today):
+                daily_backup(db, self.data, today)
             yield db
         finally:
             # Defensive rollback also ends any read snapshot before handoff.
@@ -187,6 +181,14 @@ def migrate(db):
         from .material_tier import backfill
 
         backfill(db)
+    from . import srs
+
+    srs.migrate(db)
+    lexical.migrate(db)
+    db.execute("""CREATE TABLE IF NOT EXISTS course_trash(
+         undo_id TEXT PRIMARY KEY, course TEXT NOT NULL, deleted_at TEXT NOT NULL,
+         expires_at TEXT NOT NULL, payload BLOB NOT NULL)""")
+    db.execute("CREATE INDEX IF NOT EXISTS trash_expiry ON course_trash(expires_at)")
 
 
 LIFECYCLE_SCHEMA = """

@@ -15,7 +15,9 @@ from . import material_tier
 
 SNIPPETS = {".http", ".log", ".sql", ".sh", ".py", ".c"}
 TEXT = {".md", ".txt", ".csv", ".json"} | SNIPPETS
-DOCUMENT = {".pdf", ".pptx", ".docx", ".doc", ".ppt"}
+IMAGES = {".png", ".jpg", ".jpeg", ".webp"}
+OCR_LABEL = "⚠️ 图片转写（待核对）"
+DOCUMENT = {".pdf", ".pptx", ".docx", ".doc", ".ppt"} | IMAGES
 BLOCKED = set(
     """
     .iso .zip .rar .db .sqlite .sqlite3 .7z .tar .gz .img .raw .dmg .dd .aff .e01
@@ -98,6 +100,14 @@ ADAPTERS = {"pdf": pdf, "word/document.xml": word, "ppt/presentation.xml": slide
 
 
 def decode(blob, ext, *, source=None):
+    if ext in IMAGES:
+        from . import media
+        from .documents import Page
+
+        # Reject malformed images and archive files renamed as pictures. The
+        # regular media pipeline strips metadata before storage and model use.
+        media._normalize(blob, None)
+        return [Page("", [blob], ocr=True)]
     if blob.startswith(OLE):
         if "EncryptedPackage".encode("utf-16le") in blob:
             raise Notice("encrypted")
@@ -179,45 +189,54 @@ def cells(line):
     ]
 
 
+_ANSWER_COLUMN = re.compile(r"(?:标准|正确|参考)?答案|Answers?(?: key)?", re.I)
+_STEM_COLUMN = re.compile(r"题干|题目|问题|question|stem", re.I)
+_ANALYSIS_COLUMN = re.compile(r"解析|解释|说明|analysis|explanation", re.I)
+
+
+def question_header(row):
+    return any(_ANSWER_COLUMN.fullmatch(x) for x in row) or (
+        any(_STEM_COLUMN.fullmatch(x) for x in row)
+        and any(
+            _ANALYSIS_COLUMN.fullmatch(x) or re.fullmatch("(?:选项)?A|选项", x, re.I)
+            for x in row
+        )
+    )
+
+
+def question_row(header, row):
+    if len(row) != len(header) or all(re.fullmatch(r"[-: ]*", x) for x in row):
+        return None
+    stem = answer = analysis = ""
+    options = []
+    for name, value in zip(header, row):
+        if _STEM_COLUMN.search(name):
+            stem = value
+        elif _ANSWER_COLUMN.fullmatch(name):
+            answer = value
+        elif _ANALYSIS_COLUMN.search(name):
+            analysis = value
+        elif match := re.fullmatch(r"(?:选项)?([A-H])(?:选项)?", name, re.I):
+            if value:
+                options.append(match[1] + ". " + value)
+        elif name == "选项":
+            options.append(value)
+    if not stem and len(row) > 3 and "答案" in header[3]:
+        stem = row[2]
+    return stem, "\n".join(options), answer, analysis
+
+
 def table_questions(lines):
     header = None
     for line in lines:
-        if line.count("|") < 2:
+        if "|" not in line:
             header = None
             continue
         row = cells(line)
-        if any(
-            re.fullmatch(r"(?:标准|正确|参考)?答案|Answer", x, re.I) for x in row
-        ) or (
-            any(re.fullmatch("题干|题目|问题|question|stem", x, re.I) for x in row)
-            and any(re.fullmatch("(?:选项)?A|选项", x, re.I) for x in row)
-        ):
+        if question_header(row):
             header = row
-            continue
-        if (
-            not header
-            or len(row) != len(header)
-            or all(re.fullmatch(r"[-: ]*", x) for x in row)
-        ):
-            continue
-        stem = answer = analysis = ""
-        options = []
-        for name, value in zip(header, row):
-            if re.search(r"题干|题目|问题|question|stem", name, re.I):
-                stem = value
-            elif re.fullmatch(r"(?:标准|正确|参考)?答案|Answer", name, re.I):
-                answer = value
-            elif re.search(r"解析|解释|说明|analysis|explanation", name, re.I):
-                analysis = value
-            elif match := re.fullmatch(r"(?:选项)?([A-H])(?:选项)?", name, re.I):
-                if value:
-                    options.append(match[1] + ". " + value)
-            elif name == "选项":
-                options.append(value)
-        if not stem and len(row) > 3 and "答案" in header[3]:
-            stem = row[2]
-        if stem:
-            yield stem, "\n".join(options), answer, analysis
+        elif header and (item := question_row(header, row)) and item[0]:
+            yield item
 
 
 def _marked_lines(body):
@@ -253,7 +272,7 @@ def questions(body, rules, bank):
     ]
     rows = list(table_questions("" if code else line for line, code in lines))
     if rows:
-        lines = [(x, code) for x, code in lines if code or x.count("|") < 2]
+        lines = [(x, code) for x, code in lines if code or "|" not in x]
     item = None
     field = 0
 
@@ -292,6 +311,36 @@ def questions(body, rules, bank):
             answer = match[1]
         result.append((stem, options, answer, analysis))
     return result
+
+
+def transcript(text):
+    """Separate photographed questions from any printed solution before FTS."""
+    rules = {key: re.compile(pattern, re.I) for key, pattern in RULES.items()}
+    # Consume the entire marker once. A zero-width lookahead can split
+    # 参考答案 into overlapping fragments and publish the prefix as a stem.
+    text = re.sub(
+        r"(?i)(?:【(?:(?:参考|标准|正确)?答案|(?:答案)?解析|解答)】|"
+        r"(?:(?:参考|标准|正确)?答案(?:解析)?|解析|解答|\b(?:answer|explanation|analysis))\s*[:：])",
+        r"\n\g<0>",
+        text,
+    ).strip()
+    quiz = questions(text, rules, True)
+    prefix = []
+    for line in text.splitlines():
+        clean = line.strip().lstrip("#* ")
+        if rules["answer"].match(clean) or rules["analysis"].match(clean):
+            if not quiz and any(line.strip() for line in prefix):
+                # A photographed standalone problem may have no question
+                # number. Preserve the solution separately and quarantine the
+                # original picture via the same reveal guard as numbered items.
+                quiz = questions("Q: " + text, rules, True)
+                if quiz:
+                    prefix.clear()
+            break
+        if quiz and (rules["question"].match(clean) or "|" in clean):
+            break
+        prefix.append(line)
+    return "\n".join(prefix + [f"Q: {q[0]}\n{q[1]}" for q in quiz]).strip(), quiz
 
 
 def anchor_for(body, template, title, cfg):
@@ -381,6 +430,8 @@ def _entries(folder):
 
 def _scan(root, safe, limit):
     """One metadata-only walker for previews, imports and incremental sync."""
+    from . import papers
+
     pending = [root]
     while pending:
         base = pending.pop()
@@ -403,6 +454,13 @@ def _scan(root, safe, limit):
                 elif info.st_size > limit:
                     oversize.append(name)
                 elif ext not in TEXT and ext not in DOCUMENT:
+                    blocked.append(name)
+                elif ext in IMAGES and (
+                    re.search(r"\.p[0-9]+\.[^.]+$", name, re.I)
+                    or papers.detect(name, []) == "answer"
+                ):
+                    # Previews belong to the referenced page. A standalone
+                    # import could otherwise expose a sealed paper sidecar.
                     blocked.append(name)
                 elif safe and (
                     ext not in {".md", ".txt"} or not (bank or "_知识库md" in relative)

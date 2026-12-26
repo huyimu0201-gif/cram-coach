@@ -134,7 +134,9 @@ def test_handwriting_errors_preserve_variant(api, tmp_path, monkeypatch):
         "lesson_start", course="Atlas", id=api.sample["concept_id"], offline=True
     )
     session = dict(course="Atlas", session_id=first["session"]["id"])
-    before = api("tutor_reply", **session, message="按排数相乘")
+    api("tutor_reply", **session, message="按排数相乘")
+    api("tutor_reply", **session, message="3 × 5")
+    before = api("tutor_reply", **session, message="15")
     with closing(connect(tmp_path)) as db, db:
         mid = media.upload(db, "Atlas", "image/png", diagram("formula", 7))["id"]
     args = dict(**session, media_id=mid, message="草稿")

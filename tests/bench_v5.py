@@ -1,6 +1,8 @@
 """Run a loopback benchmark with synthetic data only. Optional browser needs Playwright."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import gzip
 import json
 import os
@@ -9,6 +11,7 @@ import statistics
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from time import perf_counter_ns
 from http.client import HTTPConnection
 
@@ -121,6 +124,74 @@ def bench(url, n, term):
     )
 
 
+def concurrent_reads(url, clients, samples):
+    """Exercise pooled and non-cached views against one live WAL database."""
+    menus = {
+        "navigation": (
+            "dashboard",
+            "status",
+            "review_queue",
+            "tree",
+            "graph",
+            "overview",
+            "home_summary",
+            "search_evidence",
+        ),
+        "wave1": (
+            "dashboard",
+            "priority_queue",
+            "exam_readiness",
+            "review_queue",
+            "search_evidence",
+            "status",
+            "backup_health",
+            "snapshot_list",
+        ),
+    }
+    global_reads = {"overview", "home_summary", "backup_health", "snapshot_list"}
+
+    def measure(worker, actions, start):
+        results = []
+        conn = HTTPConnection(url.removeprefix("http://"), timeout=20)
+        try:
+            post(conn, "dashboard", course="Orbit")
+            start.wait(timeout=30)
+            for i in range(samples):
+                action = actions[(i + worker) % len(actions)]
+                args = {} if action in global_reads else {"course": "Orbit"}
+                if action == "search_evidence":
+                    args["query"] = "光帆"
+                begin = perf_counter_ns()
+                response = post(conn, action, **args)
+                results.append((perf_counter_ns() - begin) / 1e6)
+                assert response and "error" not in response
+                if action == "search_evidence":
+                    assert response["results"]
+                if action in ("backup_health", "snapshot_list"):
+                    assert response["healthy"] and response["snapshots"]
+            return results
+        finally:
+            conn.close()
+
+    with ThreadPoolExecutor(max_workers=clients) as pool:
+        for name, actions in menus.items():
+            barrier = Barrier(clients + 1)
+            futures = [
+                pool.submit(measure, i, actions, barrier) for i in range(clients)
+            ]
+            barrier.wait(timeout=30)
+            start = perf_counter_ns()
+            values = sorted(t for job in futures for t in job.result())
+            elapsed = (perf_counter_ns() - start) / 1e9
+            count = len(values)
+            print(
+                f"{name} {clients} clients {count} requests {count / elapsed:.1f} req/s "
+                f"median {statistics.median(values):.2f} "
+                f"p95 {values[(95 * count - 1) // 100]:.2f} "
+                f"p99 {values[(99 * count - 1) // 100]:.2f} ms"
+            )
+
+
 # Count commits that actually rendered a view. A parent fiber can appear on a
 # commit path without rendering. Count only a changed fiber with PerformedWork.
 INIT = r"""
@@ -224,14 +295,22 @@ def browser_check(url):
             changes = {k: v - counts[k] for k, v in page.evaluate("counts").items()}
             print(name, first, "->", last, changes)
             assert first != last and not any(changes.values())
-        # Positive control: the welcome scene must still move when visible.
+        # Current builds paint static fluting with CSS. Archived distributions
+        # can still use a canvas and must pause it outside the viewport.
         page.get_by_test_id("util-home").click()
-        canvas = page.locator(".fluted-backdrop canvas").first
-        canvas.wait_for()
+        backdrop = page.locator(".fluted-backdrop :is(.cc-fluted,canvas)").first
+        backdrop.wait_for()
+        animated = backdrop.evaluate("el => el.tagName === 'CANVAS'")
         page.wait_for_timeout(3000)
+        # Positive control for the frame counter even on an entirely static page.
+        assert page.evaluate("""async () => {
+            const before = calls.raf;
+            await new Promise(resolve => requestAnimationFrame(resolve));
+            return calls.raf > before;
+        }""")
         frames = []
         for transform in ("", "translateY(4000px)", ""):
-            canvas.evaluate("(el,value) => el.style.transform = value", transform)
+            backdrop.evaluate("(el,value) => el.style.transform = value", transform)
             page.wait_for_timeout(600)
             page.evaluate("calls.raf=0")
             page.wait_for_timeout(1400)
@@ -251,11 +330,38 @@ def browser_check(url):
             errors,
         )
         browser.close()
-        assert frames[0] > 0 and frames[1] == 0 and frames[2] > 0
+        if animated:
+            assert frames[0] > 0 and frames[1] == 0 and frames[2] > 0
+        else:
+            assert frames == [0, 0, 0]
         assert all(before.values()) and start != end and metrics["wheel"] >= 1
         return not any(
             [idle, *delta.values(), metrics["style"], metrics["csp"], external, errors]
         )
+
+
+@contextmanager
+def demo_server(python, folder, static=""):
+    """Run an isolated, offline demo without inheriting provider credentials."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("CRAM_COACH_", "NAIWA_COACH_"))
+    }
+    env["NAIWA_COACH_EMBEDDING_PROVIDER"] = "offline"
+    with subprocess.Popen(
+        [python, "-c", SERVE, str(folder), static],
+        cwd=ROOT,
+        env=env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    ) as proc:
+        try:
+            yield f"http://127.0.0.1:{int(proc.stdout.readline())}"
+        finally:
+            proc.stdin.close()
+            proc.wait(timeout=15)
 
 
 def main():
@@ -266,29 +372,22 @@ def main():
     )
     parser.add_argument("--static", default="", help="Optional baseline distribution")
     parser.add_argument("--samples", type=int, default=50)
+    parser.add_argument(
+        "--clients", type=int, default=0, help="Optional parallel read clients"
+    )
     args = parser.parse_args()
     if args.samples < 1:
         parser.error("--samples must be positive")
+    if args.clients < 0:
+        parser.error("--clients must be nonnegative")
     with TemporaryDirectory() as tmp:
         term = semester(Path(tmp) / "term")
-        with subprocess.Popen(
-            [args.python, "-c", SERVE, str(Path(tmp) / "db"), args.static],
-            cwd=ROOT,
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            env={
-                k: v for k, v in os.environ.items() if not k.startswith("CRAM_COACH_")
-            },
-        ) as proc:
-            try:
-                url = f"http://127.0.0.1:{int(proc.stdout.readline())}"
-                ok = bench(url, args.samples, term)
-                if args.browser:
-                    ok = browser_check(url) and ok
-            finally:
-                proc.stdin.close()
-                proc.wait(timeout=15)
+        with demo_server(args.python, Path(tmp) / "db", args.static) as url:
+            ok = bench(url, args.samples, term)
+            if args.clients:
+                concurrent_reads(url, args.clients, args.samples)
+            if args.browser:
+                ok = browser_check(url) and ok
     return 0 if ok else 1
 
 

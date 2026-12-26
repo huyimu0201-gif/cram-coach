@@ -6,6 +6,7 @@ from io import BytesIO
 import json
 from pathlib import Path, PurePosixPath
 import re
+from threading import Event
 from unicodedata import normalize
 
 from . import documents, media, search
@@ -415,11 +416,55 @@ def _labels(line):
         yield match
 
 
-def _parse(db, course, fid, pid, lines, state):
+def _table_lines(lines, bounds, external):
+    """Normalize labeled table cells before numbers are interpreted as stems."""
+    from . import ingest
+
+    header = None
+    for line in lines:
+        if "|" not in line:
+            header = None
+            yield line
+            continue
+        cells = ingest.cells(line)
+        if ingest.question_header(cells):
+            header = cells
+            # A full-width crop would expose adjacent answer columns.
+            if bounds is not None:
+                bounds.clear()
+        elif not header:
+            yield line
+        elif row := ingest.question_row(header, cells):
+            stem, options, answer, analysis = row
+            number = next(
+                (
+                    value
+                    for key, value in zip(header, cells)
+                    if re.fullmatch(r"题号|序号|编号|#|no\.?|number", key, re.I)
+                    and re.fullmatch(r"\d{1,4}", value)
+                ),
+                None,
+            )
+            if external and re.fullmatch(r"\d{1,4}", stem):
+                number, stem = stem, ""
+            if not stem and not number:
+                continue
+            if stem and QUESTION.match(_clean(stem)):
+                yield stem
+            else:
+                yield (number + ". " if number else "Q: ") + stem
+            yield from options.splitlines()
+            if answer:
+                yield "Answer: " + answer
+            if analysis:
+                yield "Explanation: " + analysis
+
+
+def _parse(db, course, fid, pid, lines, state, bounds=None):
     """Return crop ownership per line. The cursor carries only ids and parser state."""
     owners = []
     dirty = set()
-    for raw in lines:
+    for raw in _table_lines(lines, bounds, state.get("external")):
         line = _clean(raw)
         if not line or re.fullmatch(
             r"(?:第\s*)?\d+\s*页.*|page\s+\d+(?:\s+of\s+\d+)?", line, re.I
@@ -568,8 +613,123 @@ def _publish(db, dirty):
             db.execute("DELETE FROM page_maps WHERE page_id=?", (pid,))
 
 
-def _process(db, course, fid, src, progress, counts):
+def _needs_scan(page, pdfium, plain):
+    count = sum(c.isalnum() for c in plain)
+    if not count or plain.count("\ufffd") > count / 4:
+        return True
+    if count >= 40:
+        return False
+    width, height = page.get_size()
+    for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_IMAGE]):
+        try:
+            x, b, r, t = obj.get_bounds()
+        except pdfium.PdfiumError:
+            return True
+        if (r - x) * (t - b) >= width * height * 0.25:
+            return True
+    return False
+
+
+def _scan_images(raw, indices):
+    """Render only pages missing a usable text layer. Do not hold PDFium
+    while waiting for a vision provider or a database transaction.
+    """
     import pypdfium2 as pdfium
+
+    images = {}
+    with documents.PDF_LOCK, pdfium.PdfDocument(raw) as doc:
+        for i in indices:
+            with closing(doc[i]) as page, closing(page.get_textpage()) as text:
+                plain = text.get_text_bounded().strip()
+                width, height = page.get_size()
+                if min(width, height) <= 0 or not _needs_scan(page, pdfium, plain):
+                    continue
+                scale = min(2.2, 2200 / max(width, height))
+                with closing(page.render(scale=scale)) as bitmap:
+                    buffer = BytesIO()
+                    bitmap.to_pil().save(buffer, format="PNG")
+                    content, mime, *_ = media._normalize(buffer.getvalue(), None)
+                    images[i] = (mime, content)
+    return images
+
+
+def _scans(db, data, course, src, raw, pages, indices, cancel, counts):
+    from . import vision
+
+    results = {}
+    if data is None:
+        return results
+    for i, image in _scan_images(raw, indices).items():
+        if cancel.is_set():
+            raise InterruptedError("Cancelled")
+        lines, cached = vision.paper_transcript(
+            db, data, course, src["id"], pages[i]["id"], image, cancel
+        )
+        if lines:
+            counts["recognized_pages"] = counts.get("recognized_pages", 0) + 1
+            counts["cached_scans"] = counts.get("cached_scans", 0) + int(cached)
+        results[i] = lines
+    return results
+
+
+def _retry_scans(db, data, course, fid, src, raw, pages, done, state, cancel, counts):
+    """Fill previously skipped folios without reparsing or renumbering old items."""
+    from . import sprint
+
+    pending = state.get("pending_scans")
+    # v5 checkpoints only carried a count. Detect their empty pages on demand.
+    indices = range(done) if pending is None else list(pending)
+    for first in range(0, len(indices), BATCH):
+        scans = _scans(
+            db,
+            data,
+            course,
+            src,
+            raw,
+            pages,
+            indices[first : first + BATCH],
+            cancel,
+            counts,
+        )
+        if not scans:
+            continue
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            sprint.guard(db, course, "paper_split", {})
+            current = db.execute(
+                """SELECT last_page,state FROM paper_batches WHERE file_id=? AND source_id=?
+                ORDER BY last_page DESC LIMIT 1""",
+                (fid, src["id"]),
+            ).fetchone()
+            if not current or current[0] != done or json.loads(current[1]) != state:
+                raise ValueError("Paper progress changed")
+            for i, lines in scans.items():
+                if not lines:
+                    continue
+                external = src["id"] != fid
+                cursor = dict(qid=None, tail=external, external=external, field="stem")
+                dirty, owners = _parse(db, course, fid, pages[i]["id"], lines, cursor)
+                if not any(owners):
+                    continue
+                _publish(db, dirty)
+                if dirty and not external:
+                    # Pair an already imported answer sheet with the new items.
+                    db.execute(
+                        "DELETE FROM paper_batches WHERE file_id=? AND source_id!=?",
+                        (fid, fid),
+                    )
+                if pending is not None:
+                    pending.remove(i)
+                state["unreadable"] = max(0, state["unreadable"] - 1)
+            db.execute(
+                """UPDATE paper_batches SET state=? WHERE file_id=? AND source_id=? AND last_page=?""",
+                (json.dumps(state), fid, src["id"], done),
+            )
+
+
+def _process(db, course, fid, src, progress, counts, data=None, cancel=None):
+    import pypdfium2 as pdfium
+    from . import sprint
 
     key = fid, src["id"]
     pages = db.execute(
@@ -582,8 +742,9 @@ def _process(db, course, fid, src, progress, counts):
     ).fetchone()
     total = len(pages)
     done = saved["last_page"] if saved else 0
+    retry = data is not None and saved and json.loads(saved["state"])["unreadable"]
     counts["reused_pages"] += done
-    if done == total:
+    if done == total and not retry:
         if saved:
             counts["unreadable_pages"] += json.loads(saved["state"])["unreadable"]
         return
@@ -602,11 +763,19 @@ def _process(db, course, fid, src, progress, counts):
             unreadable=0,
         )
     )
+    if retry:
+        _retry_scans(
+            db, data, course, fid, src, raw, pages, done, state, cancel, counts
+        )
     # Release both PDFium and SQLite before waiting for a pause or cancellation.
     # Never keep a live DB read snapshot around a progress callback.
     for start in range(done, total, BATCH):
         stop = min(total, start + BATCH)
+        scans = _scans(
+            db, data, course, src, raw, pages, range(start, stop), cancel, counts
+        )
         db.execute("BEGIN IMMEDIATE")
+        sprint.guard(db, course, "paper_split", {})
         current = db.execute(
             """SELECT last_page,state FROM paper_batches
             WHERE file_id=? AND source_id=? ORDER BY last_page DESC LIMIT 1""",
@@ -633,11 +802,22 @@ def _process(db, course, fid, src, progress, counts):
                 pid = pages[i]["id"]
                 with closing(doc[i]) as page:
                     bounds = []
-                    lines = documents._pdf_text(page, pdfium, bounds).splitlines()
+                    # OCR has no reliable crop ownership. Never attach a whole
+                    # scan (which may contain solutions) to a public question.
+                    if i in scans:
+                        lines = scans[i]
+                    else:
+                        plain = documents._pdf_text(page, pdfium, bounds)
+                        lines = (
+                            []
+                            if _needs_scan(page, pdfium, plain)
+                            else plain.splitlines()
+                        )
                     if not lines:
                         state["unreadable"] += 1
+                        state.setdefault("pending_scans", []).append(i)
                         continue
-                    changed, owners = _parse(db, course, fid, pid, lines, state)
+                    changed, owners = _parse(db, course, fid, pid, lines, state, bounds)
                     dirty.update(changed)
                     for (qid, kind), image in _crops(page, bounds, owners):
                         mid = media._store(db, course, image)["id"]
@@ -661,11 +841,13 @@ def _process(db, course, fid, src, progress, counts):
     counts["unreadable_pages"] += state["unreadable"]
 
 
-def split(db, course, args, progress=None):
+def split(db, course, args, progress=None, *, data=None, cancel=None):
     """Mark one paper, or continue all already marked papers. Replays are idempotent."""
-    from . import material_tier
+    from . import material_tier, vision
 
     progress = progress or (lambda *a: None)
+    cancel = cancel or Event()
+    scan_data = data if vision.scan_enabled(data, args, paper=True) else None
     if "answer_file_id" in args and "file_id" not in args:
         raise ValueError("Expected a paper file_id")
     ids = (
@@ -704,9 +886,9 @@ def split(db, course, args, progress=None):
         previous = db.execute(
             "SELECT count(*) FROM paper_items WHERE file_id=?", (fid,)
         ).fetchone()[0]
-        _process(db, course, fid, paper, progress, counts)
+        _process(db, course, fid, paper, progress, counts, scan_data, cancel)
         if answer:
-            _process(db, course, fid, answer, progress, counts)
+            _process(db, course, fid, answer, progress, counts, scan_data, cancel)
         found = [
             dict(row)
             for row in db.execute(
@@ -723,7 +905,9 @@ def split(db, course, args, progress=None):
         items.extend(found)
         counts["new_questions"] += len(found) - previous
     if counts["unreadable_pages"]:
-        warnings.append("部分页面缺少可读取文字，已跳过。请先提供带文本层的 PDF。")
+        warnings.append(
+            "部分页面缺少可读取文字，已跳过。可启用视觉模型并选择扫描页识别，或提供带文本层的 PDF。"
+        )
     if items:
         from .ingest import refresh_frequency
 

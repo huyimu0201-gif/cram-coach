@@ -1,6 +1,6 @@
 """Portable SQLite snapshots. Only copy known rows, never install archive SQL or paths."""
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, nullcontext
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -20,7 +20,7 @@ DIRECT = (
     "files pages questions attempts taught issues concepts source_roots "
     "tutor_sessions srs_cards mock_exams little_threads memories memory_history "
     "vision_solutions media ai_batches study_resume lens_topics lens_probes "
-    "file_tiers t0_mastery t0_events mobile_events"
+    "file_tiers t0_mastery t0_events mobile_events srs_parameters"
 ).split()
 SCOPE = {"courses": "name=?", **{t: "course=?" for t in DIRECT}}
 # Global templates travel only with full snapshots. A course restore must
@@ -70,7 +70,7 @@ def _check_scope(db, course):
 def _copying(db):
     # Avoid recording a new 'last activity' for historical reviews and turns.
     triggers = db.execute("""SELECT name,sql FROM sqlite_master WHERE type='trigger'
-        AND name IN ('resume_review','resume_practice','resume_tutor')""").fetchall()
+        AND name IN ('resume_review','resume_practice','resume_tutor','memory_audit')""").fetchall()
     for name, _ in triggers:
         db.execute(f"DROP TRIGGER {name}")
     yield
@@ -93,15 +93,16 @@ def export_course(data, course):
     return _backup(data, course, True)
 
 
-def _backup(data, course, portable):
+def _backup(data, course, portable, *, connection=None):
     output = BytesIO()
     with (
         TemporaryDirectory() as temp,
-        closing(storage.connect(data)) as src,
+        (closing(storage.connect(data)) if connection is None else nullcontext(connection)) as src,
         closing(storage.connect(temp)) as dest,
         ZipFile(output, "w", ZIP_DEFLATED, compresslevel=3) as archive,
     ):
-        src.execute("BEGIN")
+        if not src.in_transaction:
+            src.execute("BEGIN")
         _check_scope(src, course)
         if (
             course is not None
@@ -148,7 +149,7 @@ def _backup(data, course, portable):
         dest.commit()
         raw = (Path(temp) / "study.sqlite").read_bytes()
         manifest = dict(
-            format="cram-course" if portable else "cram-coach",
+            format="cram-course" if portable else "naiwa-coach",
             version=storage.VERSION,
             course=course,
             database_sha256=sha256(raw).hexdigest(),
@@ -331,7 +332,8 @@ def _merge_templates(src, dest):
 
 
 def _replace(src, dest, archive, course, replace, portable):
-    dest.execute("BEGIN IMMEDIATE")
+    if not dest.in_transaction:
+        dest.execute("BEGIN IMMEDIATE")
     _check_scope(dest, course)
     where, args = _filter("courses", course)
     if not replace and (
@@ -350,6 +352,8 @@ def _replace(src, dest, archive, course, replace, portable):
     pre_lifecycle = "mobile_events" not in tables
     if pre_lifecycle:
         expected.remove("mobile_events")
+    if "srs_parameters" not in tables:
+        expected.remove("srs_parameters")
     mastery_tables = {"file_tiers", "t0_mastery", "t0_events"}
     if not portable and tables.isdisjoint(mastery_tables):
         expected -= mastery_tables
@@ -383,7 +387,21 @@ def _replace(src, dest, archive, course, replace, portable):
                 fields = [key for key in fields if key not in additions.get(table, ())]
             if legacy and table == "little_turns":
                 fields.remove("lens_json")
-            if set(fields) != set(_columns(src, table)):
+            if "srs_parameters" not in tables:
+                # Pre-Wave 1 v5 archives predate these nullable columns.
+                added = {
+                    "questions": ("variant_change",),
+                    "t0_events": ("timezone",),
+                    "review_logs": ("confidence", "calibration_gap"),
+                }
+                fields = [key for key in fields if key not in added.get(table, ())]
+            provided = set(_columns(src, table))
+            # Earlier snapshots have neither durable assistance bit. Keep the
+            # destination defaults and never trust unknown extra columns.
+            new_flag = {"questions": "pending_hint", "attempts": "assisted"}.get(table)
+            if new_flag in fields and new_flag not in provided:
+                fields.remove(new_flag)
+            if set(fields) != provided:
                 raise ValueError("Unexpected columns")
             if portable and table == "custom_lenses":
                 imported = _merge_templates(src, dest)
@@ -410,7 +428,7 @@ def _replace(src, dest, archive, course, replace, portable):
                 for row in rows:
                     name = _member(row["id"], row["mime"])
                     members.add(name)
-                    blob = archive.read(name)
+                    blob = row["content"] if archive is None else archive.read(name)
                     if (
                         not 0 < len(blob) <= media.MAX_BYTES
                         or sha256(blob).hexdigest() != row["digest"]
@@ -419,7 +437,7 @@ def _replace(src, dest, archive, course, replace, portable):
                     values = list(_translate(row, table, offsets))
                     values[fields.index("content")] = blob
                     dest.execute(sql, values)
-        if members != set(archive.namelist()):
+        if archive is not None and members != set(archive.namelist()):
             raise ValueError("Unexpected assets")
         if portable:
             # Disable legacy unbound-file preview fallback on the receiving machine.
@@ -431,6 +449,10 @@ def _replace(src, dest, archive, course, replace, portable):
             )
         if "file_tiers" not in expected:
             material_tier.backfill(dest)
+        if "srs_parameters" not in tables:
+            from . import srs
+
+            srs.refresh_legacy(dest, course)
         # FTS is derived from public page text, never from imported executable schema.
         dest.execute(
             """INSERT INTO idx(rowid,title,anchor,body)
@@ -459,7 +481,7 @@ def import_course(data, payload, course, *, replace=False):
     return _restore(data, payload, course, replace, True)
 
 
-def _restore(data, payload, course, replace, portable):
+def _restore(data, payload, course, replace, portable, *, connection=None):
     if (
         type(replace) is not bool
         or not isinstance(payload, bytes)
@@ -489,7 +511,7 @@ def _restore(data, payload, course, replace, portable):
             manifest = json.loads(archive.read("manifest.json"))
             raw = archive.read("study.sqlite")
             if (
-                manifest["format"] != ("cram-course" if portable else "cram-coach")
+                manifest["format"] not in (("cram-course",) if portable else ("naiwa-coach", "cram-coach"))
                 or manifest["version"] != storage.VERSION
                 or manifest["course"] != course
                 or sha256(raw).hexdigest() != manifest["database_sha256"]
@@ -497,8 +519,8 @@ def _restore(data, payload, course, replace, portable):
                 raise ValueError("Wrong scope or digest")
             with (
                 closing(sqlite3.connect(":memory:")) as src,
-                closing(storage.connect(data)) as dest,
-                dest,
+                (closing(storage.connect(data)) if connection is None else nullcontext(connection)) as dest,
+                (dest if connection is None else nullcontext()),
             ):
                 src.deserialize(raw)
                 src.row_factory = sqlite3.Row

@@ -14,12 +14,15 @@ from . import (
     learn,
     lenses,
     lens_context,
+    mastery,
     memory,
+    priority,
     problem_first,
     providers,
     retrieval,
     rubric,
     sprint,
+    stepwise,
     teaching_blocks,
 )
 from .db import connect
@@ -247,7 +250,11 @@ def make_lesson(db, data, course, args, ask):
     pages, truncated, saved = sources(
         db, data, node, args.get("pages"), query, allow_empty=by_problem, hops=hops
     )
-    if by_problem and (q := problem_first.representative(db, node, args.get("pages"))):
+    if by_problem and (
+        q := problem_first.representative(
+            db, node, args.get("pages"), timezone=args.get("timezone")
+        )
+    ):
         lesson = problem_first.prepare(db, node, q, pages, truncated, template=template)
         lesson["evidence_hops"] = hops
         return lesson
@@ -418,7 +425,14 @@ def _mode(db, course):
     return row[0]
 
 
-def public(db, course, sid, visual=None, compare_id=None):
+def _speedrun_window(db, course, timezone):
+    exam, status = db.execute(
+        "SELECT exam,status FROM courses WHERE name=?", (course,)
+    ).fetchone()
+    return status == "active" and priority.exam_days(exam, timezone) in (0, 1)
+
+
+def public(db, course, sid, visual=None, compare_id=None, *, timezone=None):
     session, lesson, turns = load(db, course, sid)
     teaching_blocks.visible_turns(db, course, session, lesson, turns)
     trace = []
@@ -436,6 +450,11 @@ def public(db, course, sid, visual=None, compare_id=None):
         ).fetchone()
     )
     mode = _mode(db, course)
+    waiting = (
+        lesson.get("flow") == "problem_first"
+        and session["status"] == "active"
+        and session["current_step"] == 1
+    )
     due = db.execute(
         "SELECT count(*) FROM scheduled_cards WHERE course=? AND due_at<=?",
         (course, datetime.now(UTC).isoformat()),
@@ -443,6 +462,14 @@ def public(db, course, sid, visual=None, compare_id=None):
     return dict(
         trace=trace,
         coach_mode=mode,
+        tutor_mode=lesson.get("tutor_mode", "gated"),
+        speedrun_available=waiting
+        and _speedrun_window(
+            db, course, lesson.get("timezone") if timezone is None else timezone
+        ),
+        **(
+            {"can_reveal_step": stepwise.can_reveal(session, lesson)} if waiting else {}
+        ),
         due_count=due,
         reminder=f"本课有 {due} 张到期卡，请优先复习。"
         if mode == "strict" and due
@@ -700,6 +727,8 @@ def lens_scope(session, lesson, previous):
     blocked = []
     if step == 1:
         blocked.append(lesson["rule"])
+        if lesson.get("flow") == "problem_first":
+            blocked.extend(engine.points(engine.reference(lesson["question"])[0]))
     if lesson.get("variant"):
         blocked.append(lesson["variant"]["answer"])
     elif lesson["card"].get("checks") and step == 2:
@@ -766,8 +795,21 @@ def dispatch(
     if action == "lesson_start":
         args = args | dict(flow="problem_first")
         action = "tutor_start"
+    elif action == "tutor_start" and "tutor_mode" in args and "flow" not in args:
+        # Preserve the legacy concept-only call while recognizing explicit
+        # problem-tutor modes from clients that do not send a flow.
+        args = args | dict(flow="problem_first")
+    tutor_mode = args.get("tutor_mode", "gated")
+    if tutor_mode not in ("gated", "speedrun"):
+        raise ValueError("Invalid tutor mode")
+    speedrun = tutor_mode == "speedrun"
+    if speedrun and action not in ("tutor_start", "tutor_next"):
+        raise ValueError("Use tutor_next to switch an active lesson to speedrun")
 
     def ask(instruction, material):
+        if speedrun:
+            # The checked source and local derivation are immediately available.
+            return None
         context = memory.context(db, course)
         result = providers.run(
             data,
@@ -801,12 +843,26 @@ def dispatch(
                 raise LookupError("No interactive session")
             sid = latest[0]
         return (
-            public(db, course, sid, args.get("visual"), args.get("compare_id")) | route
+            public(
+                db,
+                course,
+                sid,
+                args.get("visual"),
+                args.get("compare_id"),
+                timezone=args.get("timezone"),
+            )
+            | route
         )
     if action == "tutor_start":
         if args.get("flow", "concept") not in ("concept", "problem_first"):
             raise ValueError("Unknown lesson flow")
         by_problem = args.get("flow") == "problem_first"
+        if speedrun and (
+            not by_problem or not _speedrun_window(db, course, args.get("timezone"))
+        ):
+            raise ValueError(
+                "Speedrun requires a problem and an exam today or tomorrow"
+            )
         mode = args.get("mode", "interactive" if strict or by_problem else "quick_card")
         if mode not in ("interactive", "quick_card") or type(args["id"]) is not int:
             raise ValueError("Invalid tutorial options")
@@ -854,6 +910,20 @@ def dispatch(
         if args.get("last_turn_id", previous[-1]["id"]) != previous[-1]["id"]:
             raise ValueError("Refresh stale session")
     old_step = session["current_step"]
+    if lesson.get("flow") == "problem_first":
+        zone = mastery.user_zone(args.get("timezone", lesson.get("timezone")))
+        lesson["timezone"] = zone.key
+        args = dict(args, timezone=zone.key)
+    if speedrun and (
+        lesson.get("flow") != "problem_first"
+        or old_step != 1
+        or not _speedrun_window(db, course, args.get("timezone"))
+    ):
+        raise ValueError(
+            "Speedrun requires a new problem and an exam today or tomorrow"
+        )
+    if lesson.get("flow") == "problem_first" and action == "tutor_followup":
+        lesson["assisted" if old_step == 1 else "variant_assisted"] = True
     using_lens = action == "tutor_followup" and "lens_id" in args
     if using_lens:
         turns, route = _lens_followup(
@@ -871,6 +941,8 @@ def dispatch(
         db.execute("BEGIN IMMEDIATE")
     # A closed exam may have started while the reasoning model was running.
     sprint.guard(db, course, action, args)
+    if speedrun and not _speedrun_window(db, course, args.get("timezone")):
+        raise ValueError("Refresh stale exam date")
     if strict != (_mode(db, course) == "strict"):
         raise ValueError("Refresh stale mode")
     cid = session["concept_id"]
@@ -919,7 +991,14 @@ def dispatch(
             check = lesson["card"]["checks"][0]
             options = {
                 k: args[k]
-                for k in ("mistake_tag", "note", "timezone", "day_start", "duration_ms")
+                for k in (
+                    "mistake_tag",
+                    "note",
+                    "timezone",
+                    "day_start",
+                    "duration_ms",
+                    "confidence",
+                )
                 if k in args
             }
             srs.record(
@@ -931,6 +1010,7 @@ def dispatch(
                 front=check["question"],
                 back=check["answer"],
                 source_ref=lesson["source_ref"],
+                accuracy=float(turns[0]["meta"]["correct"]),
                 **options,
             )
     db.executemany(

@@ -16,10 +16,13 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install -e ".[dev]" ruff
+      - run: python -m pip install -e ".[dev]"
       - run: ruff check .
       - run: python -m pytest -q
-      - run: cram-coach demo --data-dir "${{ runner.temp }}/coach" --json
+      - run: python tests/audit_release.py
+      - run: naiwa-coach demo --data-dir "${{ runner.temp }}/coach" --json
+      - name: Verify the legacy CLI uses the same library
+        run: cram-coach -c Orbit status --data-dir "${{ runner.temp }}/coach" --json
       - name: Smoke-test the standalone Windows application
         if: runner.os == 'Windows' && matrix.python == '3.12'
         shell: pwsh
@@ -27,7 +30,7 @@ jobs:
           python -m pip install "PyInstaller>=6,<7"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           .\build_exe.ps1 -Python python
-          .\dist\Cram-Coach.exe demo -c Sentinel --data-dir "$env:RUNNER_TEMP/frozen" --json
+          .\dist\NaiWa-Coach.exe demo -c Sentinel --data-dir "$env:RUNNER_TEMP/frozen" --json
 
   frontend:
     runs-on: ubuntu-latest
@@ -45,5 +48,9 @@ jobs:
         with:
           bun-version: '1.4.4'
       - run: bun install --frozen-lockfile
+      - run: bun test
       - name: Type-check and bundle (tsc --noEmit, Vite)
         run: bun run build
+      - name: Audit bundled release
+        working-directory: .
+        run: python3 tests/audit_release.py

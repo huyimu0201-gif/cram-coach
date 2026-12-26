@@ -1,10 +1,12 @@
 import { QueryCache } from './queryCore';
+import { getLocalTimezone } from './utils';
 import type {
+  BackupHealth, LocalSnapshot, CourseDeletion, ExamReadiness, Panorama, PriorityQueue, SrsOptimization,
   CourseStatus, CourseStatusResult, EvergreenTarget, EvergreenResult, LanInfo,
   MobileEvent, MobileSnapshot, NodeDigest, SyncEventsResult,
   CourseImportResult, DashboardResponse, DoctorResult, DrillOptions, EvidenceSearch,
   ExamLockInfo, FileTier, GraphResponse, HomeSummary, IngestPreview, JobFrame, JobProgress, JobStatus,
-  Lang, LensBundle, LensImportResult, MaterialTier, MediaItem, OverviewResponse, PracticeState,
+  Lang, LensBundle, LensImportResult, MaterialTier, MediaItem, OverviewResponse, PracticeSrsMeta, PracticeState,
   ReviewInput, SnapshotRestoreResult, SrsCard, StudyMode, T0Attempt, T0Mastery,
 } from './types';
 
@@ -60,6 +62,14 @@ function maybeNotifyExamLocked(status: number, data: unknown, course?: string) {
 const conditionalReads = new Set([
   'home_summary', 'courses', 'overview', 'dashboard', 'tree', 'graph', 'outline',
   'tutor_state', 'exam_lock', 'review_queue', 'lens_list', 'file_tiers', 't0_mastery',
+  'exam_readiness', 'priority_queue',
+]);
+const zonedRequests = new Set([
+  't0_attempt', 't0_mastery', 'practice', 'practice_reveal', 'status', 'next',
+  'review', 'grade', 'review_queue', 'flashcards', 'submit-intuition', 'confidence', 'drill',
+  'dashboard', 'home_summary', 'overview', 'panorama', 'priority_queue', 'exam_readiness',
+  'lesson_start', 'tutor_start', 'tutor_state', 'tutor_next', 'tutor_reply', 'explain',
+  'mock_create', 'mock_submit', 'mock_adjudicate', 'vision_save',
 ]);
 const validators = new Map<string, { course?: string; etag: string; value: unknown }>();
 let validatorEpoch = 0;
@@ -76,7 +86,10 @@ async function request<T>(
   notify = true,
   signal?: AbortSignal,
 ): Promise<T> {
-  const body = JSON.stringify({ action, ...params });
+  const task = action === 'start' ? params.task : action;
+  const timezone = typeof task === 'string' && zonedRequests.has(task) && params.timezone === undefined
+    ? getLocalTimezone() : undefined;
+  const body = JSON.stringify({ action, ...params, ...(timezone && { timezone }) });
   const epoch = validatorEpoch;
   const prior = validators.get(body);
   const res = await fetch('/api', {
@@ -125,6 +138,7 @@ const reads = new Set([
   'doctor', 'check_update', 'pause', 'resume', 'concept', 'page', 'status', 'tutor_state',
   'folders', 'issues', 'paper_sources', 'ingest_preview', 'mock_get', 'mock_disputes',
   'file_tiers', 't0_mastery', 'search_evidence', 'home_summary', 'lens_export',
+  'exam_readiness', 'priority_queue', 'panorama', 'backup_health', 'snapshot_list', 'course_trash',
 ]);
 const navigationCache = new QueryCache();
 // Coalesce simultaneous permission checks but never reuse a completed decision.
@@ -201,6 +215,27 @@ async function route<T>(path: string, course?: string, body?: object): Promise<T
 // The action form of file-tier and home-summary uses the same guards and
 // response schema as the direct routes, plus the shared invalidation path.
 export const studyApi = {
+  backupHealth: (retry = false) => apiPost<BackupHealth>('backup_health', { retry }),
+  listSnapshots: () => apiPost<BackupHealth>('snapshot_list'),
+  createSnapshot: () => apiPost<{ ok: true; snapshot: LocalSnapshot }>('snapshot_create'),
+  restoreSnapshot: (snapshot_id: string) =>
+    apiPost<SnapshotRestoreResult & { snapshot_id: string; undo_snapshot_id: string }>(
+      'snapshot_restore', { snapshot_id, confirm: true }),
+  courseTrash: () =>
+    apiPost<{ courses: (CourseDeletion & { deleted_at: string })[] }>('course_trash'),
+  renameCourse: (course: string, new_name: string) =>
+    apiPost<{ ok: true; course: string; previous_name: string }>('course_rename', { course, new_name }),
+  deleteCourse: (course: string, confirm: string) =>
+    apiPost<CourseDeletion & { ok: true }>('course_delete', { course, confirm }),
+  undoDelete: (course: string, undo_id: string) =>
+    apiPost<SnapshotRestoreResult>('course_undo', { course, undo_id }),
+  examReadiness: (course: string, timezone?: string) =>
+    apiPost<ExamReadiness>('exam_readiness', { course, timezone }),
+  optimizeSrs: (course: string) => apiPost<SrsOptimization>('srs_optimize', { course }),
+  priorityQueue: (course: string, options: StudyMode & { energy?: PriorityQueue['energy']; minutes?: number } = {}) =>
+    apiPost<PriorityQueue>('priority_queue', { course, ...options }),
+  panorama: (course: string, options: StudyMode & { minutes?: number; offset?: number } = {}) =>
+    apiPost<Panorama>('panorama', { course, ...options }),
   setCourseStatus: (course: string, status: CourseStatus, term?: string) =>
     route<CourseStatusResult>('/api/course/status', course, { course, status, term }),
   setEvergreen: (course: string, target: EvergreenTarget, evergreen: boolean) =>
@@ -233,12 +268,14 @@ export const studyApi = {
     (await apiPost<GraphResponse>('graph', { course })).weak_chains ?? [],
   practice: (course: string, id: number, options: DrillOptions & { lang?: Lang } = {}) =>
     apiPost<PracticeState>('practice', { course, id, ...options }),
+  drill: (course: string, question_id: number, concept_id?: number | null, options: StudyMode & { lang?: Lang } = {}) =>
+    apiPost<PracticeState>('drill', { course, question_id, concept_id, ...options }),
   next: (course: string, options: DrillOptions & { lang?: Lang } = {}) =>
     apiPost<PracticeState>('next', { course, ...options }),
   reviewQueue: (course: string, options: DrillOptions & { limit?: number } = {}) =>
     apiPost<{ cards: SrsCard[] }>('review_queue', { course, ...options }),
   review: (course: string, input: ReviewInput) =>
-    apiPost<{ card: SrsCard }>('review', { course, ...input }),
+    apiPost<{ card: SrsCard; metrics?: Pick<PracticeSrsMeta, 'duration_ms' | 'confidence' | 'calibration_gap'> }>('review', { course, ...input }),
   grade: (course: string, answer: string, options: Partial<Omit<ReviewInput, 'card_id'>> & { lang?: Lang } = {}) =>
     apiPost<PracticeState>('grade', { course, answer, ...options }),
   searchEvidence: (course: string, query: string, concept_id?: number) =>
@@ -627,7 +664,7 @@ export async function downloadAnkiPackage(course: string): Promise<'ok' | 'no_ca
     throw new ApiError(`Export failed (${res.status})`, res.status);
   }
   const blob = await res.blob();
-  triggerBlobDownload(blob, `${safeFileName(course)}.apkg`);
+  triggerBlobDownload(blob, `naiwa-coach-${safeFileName(course)}.apkg`);
   return 'ok';
 }
 

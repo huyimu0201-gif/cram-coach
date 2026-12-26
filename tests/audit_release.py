@@ -88,6 +88,7 @@ def audit(root=ROOT):
         "web/public",
         "web/src",
         "scripts",
+        "packaging",
     ):
         for path in (root / directory).rglob("*"):
             if path.is_file() and "__pycache__" not in path.parts:

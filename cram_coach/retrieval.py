@@ -1,98 +1,16 @@
 """Rank active, course-local evidence. FTS queries contain quoted data only."""
 
-import re
-import sqlite3
-import time
 from collections import defaultdict
+import json
+import re
+
+from . import embeddings, lexical
 
 
-# Equivalent terms are grouped so repeating a synonym cannot inflate recall.
-# All input (including command examples) is treated as literal text.
-_ALIASES = (
-    ("http", "hypertext transfer protocol", "超文本传输协议"),
-    ("dns", "domain name system", "域名系统", "域名解析"),
-    ("tcp", "transmission control protocol", "传输控制协议"),
-    ("udp", "user datagram protocol", "用户数据报协议"),
-    ("ip", "internet protocol", "网际协议"),
-    ("tls", "transport layer security", "传输层安全"),
-    ("cpu", "central processing unit", "中央处理器"),
-    ("ram", "random access memory", "随机存取存储器"),
-    ("os", "operating system", "操作系统"),
-    ("dbms", "database management system", "数据库管理系统"),
-    ("sql", "structured query language", "结构化查询语言"),
-    ("acl", "access control list", "访问控制列表"),
-    ("rbac", "role-based access control", "基于角色的访问控制"),
-    ("coc", "chain of custody", "保管链", "证据流转"),
-    ("git status", "工作区状态"),
-    ("git log", "提交历史"),
-    ("grep", "文本匹配"),
-    ("tail", "日志末尾"),
-    ("pwd", "当前工作目录"),
-)
-_ALIAS_PATTERNS = {
-    group: re.compile(
-        "|".join(
-            r"(?<![a-z0-9_])" + re.escape(term) + r"(?![a-z0-9_])"
-            if term.isascii()
-            else re.escape(term)
-            for term in group
-        )
-    )
-    for group in _ALIASES
-}
-_COMMANDS_AND_ACRONYMS = {group[0] for group in _ALIASES}
-
-
-def _groups(query):
-    text = " ".join(query.casefold().split())[:500]
-    units = re.findall(r"--?[a-z][\w-]*|[a-z][a-z0-9_+.-]*|[\u3400-\u9fff]+", text)
-    groups = {}
-    for synonyms, pattern in _ALIAS_PATTERNS.items():
-        if pattern.search(text):
-            groups[synonyms[0]] = synonyms
-    for unit in units:
-        if len(unit) < 2 or any(unit in group for group in groups.values()):
-            continue
-        groups[unit] = (unit,)
-    return list(groups.values())[:16]
-
-
-def _cooccurrence(db, course, groups, lexical):
-    """Rank distinct term families, heading hits and nearby command arguments."""
-    if not groups:
-        return {}
-    expanded = [word for group in groups if len(group) > 1 for word in group]
-    candidates = set(lexical)
-    if expanded:
-        candidates.update(_matches(db, course, expanded))
-    scores = {}
-    ids = sorted(candidates)
-    for offset in range(0, len(ids), 400):
-        batch = ids[offset : offset + 400]
-        placeholders = ",".join("?" for _ in batch)
-        rows = db.execute(
-            f"""SELECT id,title,anchor,body FROM active_pages
-            WHERE course=? AND id IN ({placeholders})""",
-            (course, *batch),
-        )
-        for pid, title, anchor, body in rows:
-            header = f"{title or ''} {anchor or ''}".casefold()
-            text = header + "\n" + (body or "").casefold()
-            positions = []
-            headings = 0
-            for group in groups:
-                if pattern := _ALIAS_PATTERNS.get(group):
-                    match = pattern.search(text)
-                    pos = match.start() if match else -1
-                else:
-                    pos = text.find(group[0])
-                if pos >= 0:
-                    positions.append(pos)
-                    headings += pos < len(header)
-            if positions:
-                nearby = len(positions) > 1 and max(positions) - min(positions) <= 160
-                scores[pid] = 4 * len(positions) + headings + 2 * nearby
-    return scores
+def _terms(query):
+    """Plain terms for excerpt selection in lessons and local follow-ups."""
+    words, pairs = lexical.terms(query)
+    return words + pairs
 
 
 def _rrf(*rankings, k=60):
@@ -109,45 +27,32 @@ def _rrf(*rankings, k=60):
     return scores
 
 
-def _terms(query):
-    text = " ".join(query.split())[:500]
-    words = re.findall(r"[a-zA-Z0-9_]+|[\u3400-\u9fff]+", text)
-    terms = [text, *words]
-    for word in words:
-        if "\u3400" <= word[0] <= "\u9fff" and len(word) > 3:
-            terms.extend(word[i : i + 3] for i in range(len(word) - 2))
-    return list(dict.fromkeys(t for t in terms if t))[:40]
-
-
-def _matches(db, course, terms):
-    """Keep FTS's numeric BM25 signal. Trigram can't index short Chinese terms."""
-    phrases = ['"' + t.replace('"', '""') + '"' for t in terms if len(t) >= 3]
-    hits = {}
-    if phrases:
-        for pid, rank in db.execute(
-            """SELECT p.id, bm25(idx,5,4,1) FROM idx JOIN active_pages p ON p.id=idx.rowid
-            WHERE idx MATCH ? AND p.course=? ORDER BY 2, p.id""",
-            (" OR ".join(phrases), course),
-        ):
-            hits[pid] = -rank
-    short = [t for t in terms if len(t) == 2 or (len(t) == 1 and len(terms) == 1)]
-    if not hits:
-        # Compound Chinese questions may have only one two-character match.
-        short.extend(
-            t[:2] for t in terms if len(t) > 2 and "\u3400" <= t[0] <= "\u9fff"
-        )
-    if short:
-        short = list(dict.fromkeys(short))[:12]
-        expr = " OR ".join(
-            "instr(lower(coalesce(title,'')||' '||coalesce(anchor,'')||' '||body),lower(?))"
-            for _ in short
-        )
-        for (pid,) in db.execute(
-            f"SELECT id FROM active_pages WHERE course=? AND ({expr})", (course, *short)
-        ):
-            hits.setdefault(pid, 0.0)
-    best = max(hits.values(), default=0) or 1
-    return {k: 1.0 + 2 * v / best for k, v in hits.items()}
+def rank(db, course, query, *, passages=None):
+    """Fuse independent model and FTS5 rankings without exposing raw vector scores."""
+    lexical_hits, terms = lexical.matches(db, course, query)
+    # Numbers, option keys, code identifiers and formulas are literal lookups.
+    # A nearby embedding must not turn a wrong value into a search hit.
+    literal = re.fullmatch(
+        r"[\W\d_]+|[A-Z0-9]{2,}|\s*\d+[.)、]\s*[A-H]\s*", query
+    ) or re.search(r"[a-z][A-Z]|[_=]", query)
+    semantic = (
+        embeddings.rank(db, course, query, passages=passages)
+        if terms and not literal
+        else {}
+    )
+    # A moderate similarity is useful to rerank lexical matches, but is weak
+    # evidence for adding a page with no matching terms at all.
+    vector_hits = {
+        pid: score
+        for pid, score in semantic.items()
+        if pid in lexical_hits or score >= 0.74
+    }
+    fused = _rrf(lexical_hits, vector_hits)
+    # Reward an exact match even when a model prefers a topical neighbour.
+    for pid, weight in lexical_hits.items():
+        if weight >= lexical.EXACT_WEIGHT:
+            fused[pid] += 0.02
+    return fused, terms
 
 
 def _misses(db, course):
@@ -174,12 +79,12 @@ def _misses(db, course):
     )
 
 
-def window(text, terms, budget):
+def window(text, terms, budget, *, offset=0):
     """Center the excerpt on the most specific matching phrase, even near EOF."""
     if len(text) <= budget:
         return text
     lower = text.lower()
-    start = 0
+    start = min(len(text) - budget, max(0, offset))
     for term in sorted(terms, key=len, reverse=True):
         pos = lower.find(term.lower())
         if pos >= 0:
@@ -231,49 +136,43 @@ def question_context(db, course, qid, budget):
     return dict(evidence_hops=hops, sources=sources)
 
 
-def _dictionary(db, course, cid, primary, budget):
-    """One indexed traversal of the direct edges used by graph._dependencies."""
+def _dictionary(db, course, cid, primary, budget, terms=()):
+    """Stream one visible passage per prerequisite, within the caller's budget."""
     if not cid or budget < 32:
         return []
-    deadline = time.monotonic() + 0.020
-    db.set_progress_handler(lambda: time.monotonic() >= deadline, 500)
-    try:
-        rows = db.execute(
-            """SELECT p.id,p.filename,p.num,p.title,p.anchor,substr(p.body,1,384) body,
-            parent.id concept_id,coalesce(t.tier,'T2') tier
-            FROM concepts c JOIN json_each(c.prereqs) edge
-            JOIN concepts parent ON parent.id=edge.value AND parent.course=c.course AND parent.active
-            JOIN concept_pages m ON m.concept_id=parent.id
-            JOIN active_pages p ON p.id=m.page_id AND p.course=c.course
-            LEFT JOIN file_tiers t ON t.file_id=p.file_id AND t.course=p.course
-            WHERE c.id=? AND c.course=? AND c.active AND p.id!=? AND parent.id!=c.id
-              AND (c.stars=3 OR ? OR coalesce(parent.mastery_level,parent.mastery,0)<3)
-              AND coalesce(t.tier,'T2') IN ('T1','T2')
-              AND length(trim(substr(p.body,1,384)))>0
-              AND NOT EXISTS(SELECT 1 FROM paper_sealed WHERE page_id=p.id AND hidden)
-              AND NOT EXISTS(SELECT 1 FROM questions WHERE page_id=p.id AND label=''
-                AND (answer!='' OR analysis!=''))
-            ORDER BY coalesce(parent.mastery_level,parent.mastery,0),
-                     coalesce(t.tier,'T2'),m.position,p.id LIMIT 8""",
-            (cid, course, primary["id"], primary["tier"] == "T0"),
-        ).fetchall()
-    except sqlite3.OperationalError as exc:
-        if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT:
-            raise
-        return []
-    finally:
-        db.set_progress_handler(None, 0)
-    result = []
+    rows = db.execute(
+        """SELECT p.id,p.filename,p.num,p.title,p.anchor,p.body,
+        parent.id concept_id,parent.title term,coalesce(t.tier,'T2') tier
+        FROM concepts c CROSS JOIN json_each(c.prereqs) edge
+        CROSS JOIN concepts parent ON parent.id=edge.value AND parent.course=c.course AND parent.active
+        CROSS JOIN concept_pages m ON m.concept_id=parent.id
+        CROSS JOIN active_pages p ON p.id=m.page_id AND p.course=c.course
+        LEFT JOIN file_tiers t ON t.file_id=p.file_id AND t.course=p.course
+        WHERE c.id=? AND c.course=? AND c.active AND p.id!=? AND parent.id!=c.id
+          AND (c.stars=3 OR ? OR coalesce(parent.mastery_level,parent.mastery,0)<3)
+          AND coalesce(t.tier,'T2') IN ('T1','T2') AND length(trim(p.body))>0
+          AND NOT EXISTS(SELECT 1 FROM questions WHERE page_id=p.id AND label=''
+            AND (answer!='' OR analysis!=''))
+        ORDER BY coalesce(parent.mastery_level,parent.mastery,0),
+                 coalesce(t.tier,'T2'),m.position,p.id""",
+        (cid, course, primary["id"], primary["tier"] == "T0"),
+    )
+    picks = []
     for row in rows:
-        if time.monotonic() >= deadline or len(result) == 2 or budget < 32:
-            break
         if any(
-            row["id"] == p["id"] or row["concept_id"] == p["concept_id"] for p in result
+            row["id"] == p["id"] or row["concept_id"] == p["concept_id"] for p in picks
         ):
             continue
-        # 384 UTF-8 bytes per excerpt is a conservative token ceiling.
-        quote = row["body"][:budget].encode()[:384].decode("utf-8", "ignore")
-        result.append(dict(row, body=quote, partial=True, hop=2))
+        picks.append(dict(row))
+        if len(picks) == 2:
+            break
+    result = []
+    for i, row in enumerate(picks):
+        targets = [*terms, row.pop("term")]
+        share = budget // (len(picks) - i)
+        quote = window(row["body"], targets, share)
+        partial = len(quote) < len(row["body"])
+        result.append(dict(row, body=quote, partial=partial, hop=2))
         budget -= len(quote)
     return result
 
@@ -302,17 +201,6 @@ def recall(
         or (linked_only and cid is None)
     ):
         raise ValueError("Invalid retrieval parameters")
-    terms = _terms(query)
-    lexical = _matches(db, course, terms)
-    groups = _groups(query)
-    related = _cooccurrence(db, course, groups, lexical)
-    # Trigram and two-character substring matches are candidates only. An
-    # isolated technical query must match a term, not OS in Host or IP in script.
-    if query.strip().casefold() in _COMMANDS_AND_ACRONYMS:
-        lexical = {pid: score for pid, score in lexical.items() if pid in related}
-    fused = _rrf(lexical, related)
-    terms.extend(word for group in groups for word in group if word not in terms)
-    errors = _misses(db, course)
     chapter = None
     if cid is not None:
         row = db.execute(
@@ -323,17 +211,42 @@ def recall(
             raise LookupError("Unknown concept")
         chapter = row[0]
     requested = dict.fromkeys(selected)
+    if requested:
+        valid = db.execute(
+            """SELECT count(*) FROM json_each(?) j CROSS JOIN active_pages p ON p.id=j.value
+            WHERE p.course=? AND (? IS NULL OR EXISTS(
+                SELECT 1 FROM concept_pages cp WHERE cp.page_id=p.id AND cp.concept_id=?))""",
+            (json.dumps(list(requested)), course, cid, cid),
+        ).fetchone()[0]
+        if valid != len(requested):
+            raise ValueError("Unrelated page")
     order = {pid: i for i, pid in enumerate(requested)}
+    passages = {}
+    fused, terms = rank(db, course, query, passages=passages)
+    if not fused and not requested and terms and cid is None:
+        return [], False
+    errors = _misses(db, course)
     candidates = []
     tiers = {}
+    scope = ""
+    params = (cid, chapter, cid)
+    if terms or cid is not None:
+        # Resolve a small set of FTS hits, selected and concept-linked pages.
+        # A rare term should not have to walk the entire course.
+        scope = """(
+            SELECT value AS id FROM json_each(?)
+            UNION SELECT page_id FROM concept_pages WHERE concept_id=?
+        ) ids CROSS JOIN"""
+        params += (json.dumps(list(fused.keys() | requested.keys())), cid)
+    target = "ON p.id=ids.id" if scope else ""
     for pid, linked, same, position, tier in db.execute(
-        """SELECT p.id, max(c.id IS ? AND c.id IS NOT NULL), max(c.chapter=?),
+        f"""SELECT p.id, max(c.id IS ? AND c.id IS NOT NULL), max(c.chapter=?),
           min(CASE WHEN c.id=? THEN m.position END), t.tier
-          FROM active_pages p LEFT JOIN concept_pages m ON m.page_id=p.id
+          FROM {scope} active_pages p {target} LEFT JOIN concept_pages m ON m.page_id=p.id
           LEFT JOIN file_tiers t ON t.file_id=p.file_id AND t.course=p.course
           LEFT JOIN concepts c ON c.id=m.concept_id AND c.course=p.course AND c.active
           WHERE p.course=? GROUP BY p.id""",
-        (cid, chapter, cid, course),
+        (*params, course),
     ):
         if pid in order and (cid is None or linked):
             requested.pop(pid)
@@ -373,7 +286,7 @@ def recall(
         refs = []
         if hops is not None and not pages:
             refs = _dictionary(
-                db, course, cid, dict(id=pid, tier=tiers[pid]), budget // 3
+                db, course, cid, dict(id=pid, tier=tiers[pid]), budget // 3, terms
             )
             budget -= sum(len(p["body"]) for p in refs)
             included.update(p["id"] for p in refs)
@@ -387,10 +300,12 @@ def recall(
             from .providers import status
 
             status("evidence", evidence_hops=hops)
-        body = window(row["body"], terms, min(6000, budget))
+        body = window(
+            row["body"], terms, min(6000, budget), offset=passages.get(pid, 0)
+        )
         partial = len(body) != len(row["body"])
         pages.append(dict(row, body=body, partial=partial, **tier_metadata(tiers[pid])))
         pages.extend(refs)
         budget -= len(body)
-        truncated |= partial or bool(refs)
+        truncated |= partial or any(ref["partial"] for ref in refs)
     return pages, truncated

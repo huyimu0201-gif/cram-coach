@@ -7,7 +7,7 @@ import re
 
 from . import __version__
 
-_REPO = "huyimu0201-gif/cram-coach"
+_REPO = "huyimu0201-gif/NaiWa-coach"
 _URL = f"https://github.com/{_REPO}"
 _LIMIT = 128 * 1024
 
@@ -37,7 +37,7 @@ def check_update():
                 "GET",
                 f"/repos/{_REPO}/releases/latest",
                 headers={
-                    "User-Agent": "cram-coach",
+                    "User-Agent": "naiwa-coach",
                     "Accept": "application/vnd.github+json",
                 },
             )

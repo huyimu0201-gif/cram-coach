@@ -34,17 +34,17 @@ def test_update(github, tag, newer):
     conn.request.assert_called_once()
     assert conn.request.call_args.args == (
         "GET",
-        "/repos/huyimu0201-gif/cram-coach/releases/latest",
+        "/repos/huyimu0201-gif/NaiWa-coach/releases/latest",
     )
-    assert conn.request.call_args.kwargs["headers"]["User-Agent"] == "cram-coach"
+    assert conn.request.call_args.kwargs["headers"]["User-Agent"] == "naiwa-coach"
     response.read.assert_called_once_with(128 * 1024)
     conn.close.assert_called_once()
     assert result == {
         "current_version": "5.9.0",
         "latest_version": tag.lstrip("v"),
         "has_update": newer,
-        "release_url": f"https://github.com/huyimu0201-gif/cram-coach/releases/tag/{tag}",
-        "upgrade_cmd": "pip install --upgrade git+https://github.com/huyimu0201-gif/cram-coach.git",
+        "release_url": f"https://github.com/huyimu0201-gif/NaiWa-coach/releases/tag/{tag}",
+        "upgrade_cmd": "pip install --upgrade git+https://github.com/huyimu0201-gif/NaiWa-coach.git",
     }
 
 

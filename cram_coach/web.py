@@ -1,13 +1,16 @@
 import gzip
 import hashlib
 import json
+import logging
+import time
+from datetime import date
 import secrets
 import re
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, parse_qs
-from . import digest, mobile
+from . import digest, mobile, time_machine
 from .lan import Pairing
 from threading import Thread, Event, Condition
 from dataclasses import dataclass, field
@@ -18,6 +21,21 @@ from .providers import job_status
 from .service import INDEX_TASKS, DraftError, anki_package, handle, model, run_index
 
 STATIC = Path(__file__).with_name("static")
+READ_ROUTES = {
+    "/api/backups/health": "backup_health",
+    "/api/backups/snapshots": "snapshot_list",
+    "/api/course/trash": "course_trash",
+}
+WRITE_ROUTES = {
+    "/api/course/file-tier": "file_tier",
+    "/api/course/status": "course_status",
+    "/api/course/evergreen": "evergreen",
+    "/api/course/rename": "course_rename",
+    "/api/course/delete": "course_delete",
+    "/api/course/undo": "course_undo",
+    "/api/backups/create": "snapshot_create",
+    "/api/backups/restore": "snapshot_restore",
+}
 TYPES = {
     ".webmanifest": "application/manifest+json",
     ".js": "text/javascript",
@@ -175,7 +193,7 @@ class Jobs:
         while True:
             with self.lock:
                 self.lock.wait_for(
-                    lambda: job.offset + len(job.chunks) > pos
+                    lambda pos=pos: job.offset + len(job.chunks) > pos
                     or job.result is not None
                     or job.stop.is_set(),
                     10,
@@ -224,6 +242,7 @@ def accepts_gzip(value):
 
 
 class Handler(BaseHTTPRequestHandler):
+    server_version = "NaiWa-Coach"
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
     timeout = 20
@@ -284,7 +303,7 @@ class Handler(BaseHTTPRequestHandler):
             )
         elif mime == "application/octet-stream":
             self.send_header(
-                "Content-Disposition", 'attachment; filename="cram-coach.apkg"'
+                "Content-Disposition", 'attachment; filename="naiwa-coach.apkg"'
             )
         elif mime == "application/zip":
             name = (
@@ -294,7 +313,7 @@ class Handler(BaseHTTPRequestHandler):
                 "Content-Disposition",
                 'attachment; filename="course.cram.zip"'
                 if self.path.startswith("/export/course/")
-                else f'attachment; filename="cram-{name}.zip"',
+                else f'attachment; filename="naiwa-coach-{name}.zip"',
             )
         # A 304 has no body. Advertising a payload length here can stall
         # subsequent requests on persistent connections on Windows.
@@ -362,6 +381,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed():
             return self.send({}, 403)
         path = self.path.split("?")[0]
+        if path in READ_ROUTES:
+            return self.send(
+                handle(self.server.jobs.data, READ_ROUTES[path], _pool=self.server.pool)
+            )
         if path == "/api/lan/info":
             if not self.server.pairing:
                 return self.send(dict(enabled=False, urls=[], qr_svg="", pin=None))
@@ -542,7 +565,10 @@ class Handler(BaseHTTPRequestHandler):
                 (
                     job.result
                     for job in reversed(jobs.table.values())
-                    if job.task == "doctor" and job.result and "recommendation" in job.result and not job.stop.is_set()
+                    if job.task == "doctor"
+                    and job.result
+                    and "recommendation" in job.result
+                    and not job.stop.is_set()
                 ),
                 None,
             )
@@ -576,9 +602,7 @@ class Handler(BaseHTTPRequestHandler):
             or self.path
             not in (
                 "/api",
-                "/api/course/file-tier",
-                "/api/course/status",
-                "/api/course/evergreen",
+                *WRITE_ROUTES,
                 "/api/lan/pair",
                 "/api/mobile/sync-events",
                 "/api/course/node-digest/summarize",
@@ -607,11 +631,7 @@ class Handler(BaseHTTPRequestHandler):
                     )
                 )
             if self.path != "/api":
-                p["action"] = {
-                    "/api/course/file-tier": "file_tier",
-                    "/api/course/status": "course_status",
-                    "/api/course/evergreen": "evergreen",
-                }[self.path]
+                p["action"] = WRITE_ROUTES[self.path]
             action = p.pop("action")
             conditional = False
             jobs = self.server.jobs
@@ -625,6 +645,7 @@ class Handler(BaseHTTPRequestHandler):
                     "data",
                     "_pool",
                     "_tier_batch",
+                    "_scan_import",
                 )
             ):
                 raise ValueError("Reserved parameter")
@@ -638,10 +659,19 @@ class Handler(BaseHTTPRequestHandler):
                 action == "index" and p.get("index_mode") == "ai"
             ):
                 out = jobs.start(dict(p, task=action))
-            elif action == "demo_clear":
+            elif action in (
+                "demo_clear",
+                "course_status",
+                "course_rename",
+                "course_delete",
+                "course_undo",
+                "snapshot_restore",
+            ):
                 with jobs.lock:
                     related = [
-                        k for k, j in jobs.table.items() if j.course == p["course"]
+                        k
+                        for k, j in jobs.table.items()
+                        if action == "snapshot_restore" or j.course == p["course"]
                     ]
                     if any(jobs.table[k].result is None for k in related):
                         return self.send(dict(error="jobs_active"), 409)
@@ -661,6 +691,19 @@ class Handler(BaseHTTPRequestHandler):
             elif action == "home_summary":
                 out = self.home_summary(p)
                 conditional = True
+            elif action in (
+                "status",
+                "search",
+                "search_evidence",
+                "backup_health",
+                "snapshot_list",
+                "course_trash",
+                "panorama",
+                "mistake_radar",
+            ):
+                # Share prepared statements and page caches without replaying
+                # private payloads or stale exam permissions from an HTTP cache.
+                out = handle(jobs.data, action, _pool=self.server.pool, **p)
             elif action in {
                 "file_tiers",
                 "t0_mastery",
@@ -674,6 +717,8 @@ class Handler(BaseHTTPRequestHandler):
                 "tutor_state",
                 "exam_lock",
                 "review_queue",
+                "exam_readiness",
+                "priority_queue",
                 "lens_list",
             }:
                 conditional = action not in ("lesson_start",)
@@ -766,6 +811,8 @@ class StudyServer(ThreadingHTTPServer):
         self.pairing = Pairing() if lan else None
         self.scheme = "https" if tls else "http"
         self.pool = ConnectionPool(data)
+        self._maintenance_at = 0
+        self._maintenance_thread = None
         # Run migrations and the daily hot backup even before the first API call.
         with self.pool.lease():
             pass
@@ -773,6 +820,27 @@ class StudyServer(ThreadingHTTPServer):
         super().__init__(("0.0.0.0" if lan else "127.0.0.1", port), Handler)
         if tls:
             self.socket = tls.wrap_socket(self.socket, server_side=True)
+
+    def service_actions(self):
+        # The HTTP loop also wakes on idle desktops. Never copy a database on
+        # the accept thread or run concurrent housekeeping for this server.
+        if time.monotonic() < self._maintenance_at:
+            return
+        self._maintenance_at = time.monotonic() + 60
+        if time_machine.due(self.pool.data, date.today()) and not (
+            self._maintenance_thread and self._maintenance_thread.is_alive()
+        ):
+            self._maintenance_thread = Thread(target=self._maintain, daemon=True)
+            self._maintenance_thread.start()
+
+    def _maintain(self):
+        try:
+            with self.pool.lease():
+                pass
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Backup connection failed (%s)", type(exc).__name__
+            )
 
     def server_close(self):
         try:

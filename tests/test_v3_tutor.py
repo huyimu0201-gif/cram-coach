@@ -148,7 +148,7 @@ def test_quick_card_and_check(lesson):
     with closing(connect(lesson.path)) as db:
         assert tuple(
             db.execute("SELECT rating,mistake_tag FROM review_logs").fetchone()
-        ) == (1, "guessed")
+        ) == (2, "guessed")
 
 
 def test_priority_page_and_distinct_checks_retain_history(lesson):

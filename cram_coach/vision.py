@@ -6,7 +6,7 @@ import re
 import threading
 
 from . import cards, engine, learn, media, memory, providers, retrieval, search, srs
-from . import evidence, papers
+from . import evidence, mastery, papers, sprint
 
 SCHEMA = """
 CREATE TABLE vision_solutions(
@@ -76,6 +76,54 @@ def _transcribe(data, task, image, cancel):
     return dict(provider=result["provider"], warning="", text=text)
 
 
+def scan_enabled(data, args, *, paper=False):
+    """Sealed papers always require explicit consent, even during AI indexing."""
+    requested = args.get("recognize_scans")
+    if requested is None:
+        requested = not paper and args.get("index_mode") == "ai"
+    if not requested or args.get("offline") or data is None:
+        return False
+    values = providers.settings(data)
+    return (
+        values["vision"]
+        and providers.route_for(values, "page_recognize", True)[0] != "offline"
+    )
+
+
+def paper_transcript(db, data, course, fid, pid, image, cancel):
+    """A private transcript is only passed to the paper's answer separator."""
+    from . import sprint
+
+    digest = sha256(b"sealed-paper\0" + image[1]).hexdigest()
+    cached = db.execute(
+        """SELECT t.text FROM transcriptions t JOIN pages p ON p.id=t.page_id
+        JOIN paper_sealed s ON s.page_id=p.id
+        WHERE p.course=? AND t.digest=? LIMIT 1""",
+        (course, digest),
+    ).fetchone()
+    if cached:
+        return cached[0].splitlines(), True
+    sprint.guard(db, course, "paper_split", {})
+    result = _transcribe(data, "page_recognize", image, cancel)
+    if cancel.is_set():
+        raise InterruptedError("Cancelled")
+    if not result.get("text"):
+        return [], False
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        sprint.guard(db, course, "paper_split", {})
+        changed = db.execute(
+            """INSERT OR IGNORE INTO transcriptions(page_id,digest,provider,text)
+            SELECT p.id,?,?,? FROM pages p JOIN paper_sealed s ON s.page_id=p.id
+            WHERE p.course=? AND p.file_id=? AND p.id=?
+            AND NOT EXISTS(SELECT 1 FROM retired_files r WHERE r.id=p.file_id)""",
+            (digest, result["provider"], result["text"], course, fid, pid),
+        ).rowcount
+        if not changed:
+            raise ValueError("Paper changed")
+    return result["text"].splitlines(), False
+
+
 def handwriting(db, data, course, mid, cancel):
     if not media.is_upload(db, course, mid):
         raise LookupError("Unknown draft")
@@ -87,12 +135,47 @@ def handwriting(db, data, course, mid, cancel):
     return result["text"]
 
 
+def _picture_sheet(db, course, pictures):
+    """Fit image-only slide fragments into one bounded, ordered model input."""
+    from io import BytesIO
+    from math import ceil, sqrt
+
+    from PIL import Image
+
+    columns = ceil(sqrt(len(pictures)))
+    rows = ceil(len(pictures) / columns)
+    largest = max(max(p["width"], p["height"]) for p in pictures)
+    cell = max(1, min(largest, 2200 // columns))
+    canvas = Image.new("RGB", (columns * cell, rows * cell), "white")
+    for i, record in enumerate(pictures):
+        _, raw = media.read(db, course, record["id"])
+        with Image.open(BytesIO(raw)) as picture:
+            picture.thumbnail((cell, cell))
+            x = (i % columns) * cell + (cell - picture.width) // 2
+            y = (i // columns) * cell + (cell - picture.height) // 2
+            mask = picture.getchannel("A") if "A" in picture.getbands() else None
+            canvas.paste(picture, (x, y), mask)
+    output = BytesIO()
+    canvas.save(output, format="PNG")
+    raw, mime, *_ = media._normalize(output.getvalue(), None)
+    return mime, raw
+
+
 def _page_image(db, data, course, pid, selected):
     pictures = media.for_page(db, course, pid)
     if selected is not None:
         if _id(selected) not in {p["id"] for p in pictures}:
             raise LookupError("Unrelated image")
         return media.read(db, course, selected)
+    name = db.execute(
+        "SELECT filename FROM active_pages WHERE course=? AND id=?", (course, pid)
+    ).fetchone()
+    if (
+        pictures
+        and name
+        and (name[0] or "").lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+    ):
+        return media.read(db, course, pictures[0]["id"])
     preview = search.preview(db, data, course, pid)
     if preview:
         try:
@@ -100,12 +183,20 @@ def _page_image(db, data, course, pid, selected):
             return mime, raw
         except (ValueError, ImportError):
             pass
+    if (
+        len(pictures) > 1
+        and name
+        and (name[0] or "").lower().endswith((".docx", ".pptx"))
+    ):
+        return _picture_sheet(db, course, pictures)
     if pictures:
         largest = max(pictures, key=lambda p: p["width"] * p["height"])
         return media.read(db, course, largest["id"])
 
 
-def _recognize(db, data, course, args, cancel, enabled):
+def _recognize(db, data, course, args, cancel, enabled, stats=None):
+    from . import ingest, sprint
+
     pid = _id(args["id"])
     source = db.execute(
         "SELECT * FROM active_pages WHERE course=? AND id=?", (course, pid)
@@ -113,9 +204,23 @@ def _recognize(db, data, course, args, cancel, enabled):
     if not source or papers.sealed(db, pid):
         raise LookupError("Unknown page")
     image = _page_image(db, data, course, pid, args.get("media_id"))
-    if not image:
-        return _unavailable("image_unavailable")
-    digest = sha256(image[1]).hexdigest()
+    if image:
+        digest = sha256(image[1]).hexdigest()
+    else:
+        # A previous transcript can have quarantined its mixed answer image.
+        # Reuse the public text only. Never fetch restricted image bytes.
+        prior = db.execute(
+            """SELECT t.digest FROM transcriptions t JOIN active_pages p ON p.id=t.page_id
+            WHERE p.course=? AND NOT EXISTS(SELECT 1 FROM paper_sealed s WHERE s.page_id=p.id)
+            AND (t.page_id=? OR t.digest IN (
+                SELECT m.digest FROM page_media x JOIN media m ON m.id=x.media_id
+                WHERE x.page_id=? AND m.course=?))
+            ORDER BY (t.page_id=?) DESC,t.rowid DESC LIMIT 1""",
+            (course, pid, pid, course, pid),
+        ).fetchone()
+        if not prior:
+            return _unavailable("image_unavailable")
+        digest = prior["digest"]
     cached = db.execute(
         "SELECT provider,text FROM transcriptions WHERE page_id=? AND digest=?",
         (pid, digest),
@@ -124,13 +229,44 @@ def _recognize(db, data, course, args, cancel, enabled):
         return dict(cached, id=pid, warning="", ocr=source["ocr"])
     if not enabled:
         return _unavailable()
-    result = _transcribe(data, "page_recognize", image, cancel)
+    # Duplicated scans across decks or page numbers need only one model call.
+    # Resolve the hash in this course and among public, active sources only.
+    reuse = db.execute(
+        """SELECT t.provider,t.text,t.page_id FROM transcriptions t
+        JOIN active_pages p ON p.id=t.page_id WHERE t.digest=? AND p.course=?
+        AND NOT EXISTS(SELECT 1 FROM paper_sealed s WHERE s.page_id=p.id)
+        ORDER BY t.page_id LIMIT 1""",
+        (digest, course),
+    ).fetchone()
+    if not image and not reuse:
+        return _unavailable("image_unavailable")
+    result = (
+        dict(provider=reuse["provider"], text=reuse["text"], warning="")
+        if reuse
+        else _transcribe(data, "page_recognize", image, cancel)
+    )
     if "code" in result:
         return result
-    body = (
-        (source["body"] or "").rstrip() + "\n\n⚠️ 图片转写（待核对）\n" + result["text"]
-    )
+    if cancel.is_set():
+        return dict(error="Cancelled")
+    # Keep answer fields out of page search, prompt context and tier samples.
+    # An image transcript is evidence to verify, not a new trusted answer key.
+    public, quiz = ingest.transcript(result["text"])
+    if reuse:
+        stored = db.execute(
+            """SELECT stem,options,answer,analysis FROM questions
+            WHERE course=? AND page_id=? AND label=? AND instr(?,stem)>0""",
+            (course, reuse["page_id"], ingest.OCR_LABEL, public),
+        ).fetchall()
+        quiz = stored or quiz
+    if not public:
+        return _unavailable("invalid_vision_result")
+    result["text"] = public
+    body = "\n".join(
+        ((source["body"] or "").rstrip(), "", ingest.OCR_LABEL, public)
+    ).lstrip()
     db.execute("BEGIN IMMEDIATE")
+    sprint.guard(db, course, "page_recognize", args)
     if papers.sealed(db, pid):
         raise ValueError("Page changed")
     updated = db.execute(
@@ -150,7 +286,85 @@ def _recognize(db, data, course, args, cancel, enabled):
         "INSERT INTO transcriptions VALUES(?,?,?,?)",
         (pid, digest, result["provider"], result["text"]),
     )
+    added = 0
+    for stem, options, answer, analysis in quiz:
+        added += db.execute(
+            """INSERT INTO questions(course,page_id,stem,options,answer,analysis,label)
+            SELECT ?,?,?,?,?,?,?
+            WHERE NOT EXISTS(SELECT 1 FROM questions WHERE page_id=? AND stem=?)""",
+            (course, pid, stem, options, answer, analysis, ingest.OCR_LABEL, pid, stem),
+        ).rowcount
+    if any(q[2] or q[3] for q in quiz):
+        # A photograph can contain the printed key. Link it as answer media,
+        # subject to the same reveal guard as a cropped solution from a PDF.
+        db.execute(
+            """INSERT OR IGNORE INTO question_images(question_id,media_id,kind)
+            SELECT q.id,x.media_id,'answer' FROM questions q
+            JOIN page_media x ON x.page_id=q.page_id WHERE q.page_id=? AND q.course=?
+            AND q.label=? AND (q.answer!='' OR q.analysis!='')
+            AND (? IS NULL OR x.media_id=?)""",
+            (pid, course, ingest.OCR_LABEL, args.get("media_id"), args.get("media_id")),
+        )
+    if stats is not None:
+        stats["cached"] += int(bool(reuse))
+        stats["questions"] += added
     return dict(result, id=pid, ocr=0)
+
+
+def recognize_pending(db, data, course, args, progress=None, cancel=None):
+    """Recognize scan pages only on a permitted import, outside writer locks.
+
+    Successful pages commit independently. A retry can continue after a model
+    outage or cancellation without uploading already indexed pages again.
+    """
+    from . import sprint
+
+    requested = args.get("recognize_scans")
+    if requested is not None and type(requested) is not bool:
+        raise ValueError("Expected boolean recognize_scans")
+    if requested is None:
+        requested = args.get("index_mode") == "ai"
+    if not requested or args.get("offline"):
+        return None
+    rows = db.execute(
+        """SELECT p.id,p.filename FROM active_pages p WHERE p.course=? AND p.ocr
+        AND NOT EXISTS(SELECT 1 FROM paper_sealed s WHERE s.page_id=p.id)
+        AND NOT EXISTS(SELECT 1 FROM text_only x WHERE x.file_id=p.file_id)
+        AND (lower(p.filename) LIKE '%.pdf'
+             OR EXISTS(SELECT 1 FROM page_media x WHERE x.page_id=p.id))
+        ORDER BY p.file_id,p.num,p.id""",
+        (course,),
+    ).fetchall()
+    if not rows:
+        return None
+    stats = dict(pending=len(rows), recognized=0, cached=0, failed=0, questions=0)
+    if not scan_enabled(data, args):
+        return dict(stats, code="vision_unavailable")
+    cancel = cancel or threading.Event()
+    for i, (pid, filename) in enumerate(rows):
+        if progress:
+            progress("recognize", i, len(rows), filename)
+        if cancel.is_set():
+            raise InterruptedError("Cancelled")
+        sprint.guard(db, course, "page_recognize", args)
+        try:
+            with db:
+                result = _recognize(db, data, course, {"id": pid}, cancel, True, stats)
+                if cancel.is_set():
+                    raise InterruptedError("Cancelled")
+        except (sprint.ExamLocked, InterruptedError):
+            raise
+        except (ValueError, LookupError, OSError):
+            stats["failed"] += 1
+            continue
+        if result.get("text"):
+            stats["recognized"] += 1
+            stats["pending"] -= 1
+        else:
+            stats["failed"] += 1
+    if progress:
+        progress("recognize", len(rows), len(rows), "")
+    return stats
 
 
 def _material(db, course, cid, question, request, budget):
@@ -231,6 +445,7 @@ def _solve(db, data, course, args, cancel, enabled, limit):
         return _unavailable("invalid_vision_result")
     sources = solution["sources"]
     db.execute("BEGIN IMMEDIATE")
+    sprint.guard(db, course, "vision_solve", args)
     if cid is not None:
         learn.topic(db, course, cid)
     for source in sources:
@@ -266,6 +481,7 @@ def _saved(db, course, args, save):
     sid = _id(args["solution_id"])
     if save:
         db.execute("BEGIN IMMEDIATE")
+        sprint.guard(db, course, "vision_save", args)
     row = db.execute(
         "SELECT * FROM vision_solutions WHERE id=? AND course=?", (sid, course)
     ).fetchone()
@@ -297,6 +513,7 @@ def _saved(db, course, args, save):
             result["question"],
             back,
             source,
+            zone=mastery.user_zone(args.get("timezone")),
         )
         card_id = card["id"]
         links = {row["media_id"]}
@@ -308,7 +525,15 @@ def _saved(db, course, args, save):
             "INSERT INTO card_media VALUES(?,?)", ((card_id, mid) for mid in links)
         )
         level = {"no_idea": 0, "guessed": 2}.get(tag, 1)
-        srs._answer(db, course, card, level, mistake_tag=tag, flagged=True)
+        srs._answer(
+            db,
+            course,
+            card,
+            level,
+            mistake_tag=tag,
+            flagged=True,
+            timezone=args.get("timezone"),
+        )
         db.execute(
             "UPDATE vision_solutions SET card_id=?, result_json=? WHERE id=?",
             (card_id, json.dumps(result, ensure_ascii=False), sid),

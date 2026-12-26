@@ -68,18 +68,15 @@ export interface ScoringPoint {
 
 /** Prefer explicit enumeration. Never pad an indivisible answer with invented facts. */
 export function splitScoringPoints(reference: string): ScoringPoint[] {
-  const numbered = /(?:^|[\s。；;])(?:[（(]\d{1,2}[）)]|\d{1,2}(?:[、)）]|\.(?!\d)))/g;
+  const numbered = /(?:^|[\s。；;])(?:[（(]\d+[）)]|\d+(?:[、)）]|\.(?!\d)))/g;
   const body = (reference.match(numbered)?.length ?? 0) >= 2 ? reference.replace(numbered, '\n') : reference;
-  const normalized = body.replace(/^[ \t]*[-*•]\s+/gm, '\n').replace(/[①-⑩]/g, '\n');
+  const normalized = body.replace(/^[ \t]*[-*•]\s+/gm, '\n').replace(/[①-⑳㉑-㉟㊱-㊿]/g, '\n');
   let parts = normalized.split(/[\r\n；;。！？]+|\.\s+/).map(s => s.trim()).filter(Boolean);
-  if (parts.length < 3) parts = parts.flatMap(s => s.split(/[，、]|,\s+/)).map(s => s.trim()).filter(Boolean);
-  const count = Math.min(5, parts.length);
+  if (parts.length < 3) parts = parts.flatMap(s =>
+    /[=＝$()（）]/.test(s) ? [s] : s.split(/[，、]|,\s+/),
+  ).map(s => s.trim()).filter(Boolean);
   const core = /核心|必答|关键|要点|必须|必写|★|\b(?:core|must)\b/i;
-  const hasCore = parts.some(s => core.test(s));
-  return Array.from({ length: count }, (_, id) => {
-    const text = parts.slice(Math.floor(id * parts.length / count), Math.floor((id + 1) * parts.length / count)).join('；');
-    return { id, text, core: hasCore ? core.test(text) : id === 0 };
-  });
+  return parts.map((text, id) => ({ id, text, core: core.test(text) }));
 }
 
 export function scoreChecklist(points: readonly ScoringPoint[], checked: Iterable<number>, total = 100) {

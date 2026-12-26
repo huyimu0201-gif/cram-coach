@@ -4,13 +4,44 @@ from datetime import UTC, datetime, timedelta
 import json
 import re
 
-from . import digest, exports, mastery, sprint, srs
+from . import digest, exports, mastery, rubric, sprint, srs
+
+
+def _hide_copies(text, answer):
+    """Hide exact copies and equivalent printed equations without changing option labels."""
+    key = rubric.math_key(answer) if "=" in answer or "＝" in answer else None
+    masked = []
+    for line in text.splitlines():
+        if re.fullmatch("[A-H]", answer) and re.match(r"^\s*[A-H][.、)）]", line):
+            masked.append(line)
+            continue
+        line = line.replace(answer, "____")
+        visible = re.sub(r"[\s*$·×⋅\x60]", "", rubric._math_text(line))
+        if key and key.replace("*", "") in visible:
+            line = "____"
+        masked.append(line)
+    return "\n".join(masked)
+
+
+def _recall_target(back):
+    evidence = re.split(r"(?:^|\n)\s*原页依据[:：]\s*", back, maxsplit=1)[-1].strip()
+    if not evidence:
+        return "", None
+    passage = evidence.splitlines()[-1][:240].strip()
+    equation = re.search(r"[A-Za-zΑ-ω][\w^_{}]*\s*[=＝]\s*[^，。；;、\n$]+", passage)
+    if equation and rubric.math_key(equation[0]):
+        return passage, equation[0].strip()
+    target = re.search(
+        r"[A-Za-z0-9]+(?:[.+*/-][A-Za-z0-9]+)*|[\u3400-\u9fff]{1,8}", passage[::-1]
+    )
+    return passage, target.group()[::-1] if target else None
 
 
 def snapshot(db, course):
     db.execute("BEGIN")
     sprint.guard(db, course, "mobile_snapshot", {})
-    if not db.execute("SELECT 1 FROM courses WHERE name=?", (course,)).fetchone():
+    catalog = db.execute("SELECT mode FROM courses WHERE name=?", (course,)).fetchone()
+    if not catalog:
         raise LookupError("Unknown course")
     questions = digest.originals(db, course)
     history = digest.previous_lenses(db, course)
@@ -29,18 +60,14 @@ def snapshot(db, course):
         (course,),
     ):
         # Keep enough context for recall without displaying the missing phrase.
-        passage = back.splitlines()[-1][:240] if back.strip() else ""
-        target = re.search(
-            r"[A-Za-z0-9]+(?:[.+*/-][A-Za-z0-9]+)*|[\u3400-\u9fff]{1,8}", passage[::-1]
-        )
-        if target:
-            answer = target.group()[::-1]
-            prompt = passage.replace(answer, "____")
+        passage, answer = _recall_target(back)
+        if answer:
             clozes.append(
                 dict(
                     card_id=cid,
-                    front=front.replace(answer, "____") + "\n" + prompt,
+                    front=_hide_copies(front + "\n" + passage, answer),
                     back=back,
+                    target=answer,
                 )
             )
         else:
@@ -50,12 +77,16 @@ def snapshot(db, course):
             clozes.append(
                 dict(
                     qid=q["qid"],
-                    front=q["stem"].replace(q["answer"], "____") + "\n____",
+                    front=_hide_copies(q["stem"], q["answer"])
+                    + ("\n" + q["options"] if q["options"] else "")
+                    + "\n____",
                     back=q["answer"],
+                    target=q["answer"],
                 )
             )
     return dict(
         course=course,
+        mode=catalog[0],
         generated_at=datetime.now(UTC).isoformat(),
         t0_questions=questions,
         red_cards=[q for q in questions if q["red_card"]],
@@ -77,40 +108,19 @@ def replay(db, event, course):
     )
     if not when.tzinfo or when > now + timedelta(minutes=5) or when.year < 2000:
         raise ValueError("Invalid review time")
-    options = {
-        k: mastery.flag(event, k)
-        for k in ("closed_book", "used_hint", "peeked_answer", "uncertain")
-    }
     if event["kind"] == "t0_attempt":
-        qid = event["qid"]
-        if type(qid) is not int or type(event["correct"]) is not bool:
-            raise ValueError("Invalid attempt")
-        correct = event["correct"]
-        mastery.record(db, course, qid, correct, options, now=when, required=True)
-        level = (
-            3
-            if correct
-            and options["closed_book"]
-            and not any(options[k] for k in ("used_hint", "peeked_answer", "uncertain"))
-            else 1
+        # Old clients supplied no evidence of a closed-book attempt.
+        mastery.record_manual(
+            db,
+            course,
+            dict(event, closed_book=event.get("closed_book", False)),
+            when=when,
         )
-        srs.record(db, course, None, qid, level, reviewed_at=when)
     elif event["kind"] == "review":
-        row = srs._get(db, course, event["card_id"], visible=True)
         level = event["mastery_level"]
         if type(level) is not int or not 1 <= level <= 4:
             raise ValueError("Invalid level")
-        srs._answer(db, course, row, level, reviewed_at=when)
-        if row["question_id"]:
-            mastery.record(
-                db,
-                course,
-                row["question_id"],
-                level >= 3,
-                options,
-                kind="review",
-                now=when,
-            )
+        srs.review(db, course, event, when=when)
     else:
         raise ValueError("Invalid event kind")
 

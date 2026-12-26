@@ -42,7 +42,8 @@ def test_commands_and_source_pages(run, tmp_path):
     assert len(plan) == 7 and plan == run("plan")["plan"]
     assert run("panorama", "--offset", 2)["plan"] == plan[2:]
     assert run("plan", "--offset", -1, code=2)["error"]
-    assert sum(plan[0][k] for k in ("learn", "reinforce", "sprint")) == 90
+    assert sum(plan[0][k] for k in ("learn", "reinforce", "sprint", "reserve")) == 90
+    assert sum(task["minutes"] for task in plan[0]["items"]) == 90 - plan[0]["reserve"]
     page = run("concept", topic)["pages"][-1]
     assert run("page", page["id"])["body"] == page["body"]
     assert run("concept", topic, "--pages", page["id"])["pages"][0] == page

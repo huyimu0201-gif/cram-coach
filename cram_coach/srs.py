@@ -3,22 +3,31 @@
 from collections import Counter, defaultdict
 from contextlib import closing
 from datetime import UTC, date, datetime, time, timedelta
+from functools import lru_cache
 from hashlib import sha256
 from html import escape
 from io import BytesIO
 import json
 from itertools import count
-from math import tanh
+import logging
+from math import isfinite, tanh
 import sqlite3
 from zipfile import ZIP_DEFLATED, ZipFile
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-
 from fsrs import Card, Rating, Scheduler, State
-from tzlocal import get_localzone_name
 
 from . import drill_filters, engine, mastery, media, memory, outline
 
-ACTIONS = {"flashcards", "review_queue", "review", "mistake_radar"}
+logger = logging.getLogger(__name__)
+
+ACTIONS = {
+    "flashcards",
+    "review_queue",
+    "review",
+    "mistake_radar",
+    "exam_readiness",
+    "srs_optimize",
+}
+MEASURES = ("timezone", "day_start", "duration_ms", "confidence")
 MISTAKE_TAGS = {
     "no_idea",
     "forgot_formula",
@@ -29,20 +38,20 @@ MISTAKE_TAGS = {
     "guessed",
 }
 RATINGS = (
-    Rating.Again,
-    Rating.Again,
-    Rating.Again,
-    Rating.Hard,
+    Rating.Again,  # no idea: shorter first relearning step
+    Rating.Again,  # wrong: an actual lapse, never a successful Hard recall
+    Rating.Hard,  # guessed correctly: keep in the red pool for early retesting
+    Rating.Hard,  # uncertain
     Rating.Good,
     Rating.Easy,
 )
-SCHEDULER = Scheduler(enable_fuzzing=False)
-EVERGREEN = Scheduler(desired_retention=0.80, enable_fuzzing=False)
+SCHEDULER = Scheduler(enable_fuzzing=True)
+EVERGREEN = Scheduler(desired_retention=0.80, enable_fuzzing=True)
 _EVERGREEN = """(c.evergreen OR EXISTS(SELECT 1 FROM concepts n
     WHERE n.id=c.concept_id AND n.course=c.course AND n.evergreen))"""
 RETENTION = {"T0": 0.94, "T1": 0.88, "T2": 0.83}
 SCHEDULERS = {
-    tier: Scheduler(desired_retention=value, enable_fuzzing=False)
+    tier: Scheduler(desired_retention=value, enable_fuzzing=True)
     for tier, value in RETENTION.items()
 }
 
@@ -78,6 +87,90 @@ CREATE INDEX srs_history ON review_logs(card_id,id);
 """
 
 
+def migrate(db):
+    """Apply the additive learning schema under the caller's migration lock."""
+    legacy = not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE name='srs_parameters' AND type='table'"
+    ).fetchone()
+    additions = {
+        "questions": (
+            "variant_change TEXT",
+            "pending_hint INTEGER NOT NULL DEFAULT 0 CHECK(pending_hint IN (0,1))",
+        ),
+        "attempts": ("assisted INTEGER NOT NULL DEFAULT 0 CHECK(assisted IN (0,1))",),
+        "t0_events": ("timezone TEXT",),
+        "review_logs": (
+            "confidence REAL CHECK(confidence BETWEEN 0 AND 1)",
+            "calibration_gap REAL CHECK(calibration_gap BETWEEN -1 AND 1)",
+        ),
+    }
+    for table, columns in additions.items():
+        present = {r[1] for r in db.execute(f"PRAGMA table_info({table})")}
+        for column in columns:
+            if column.split()[0] not in present:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {column}")
+    db.execute("""CREATE TABLE IF NOT EXISTS srs_parameters(
+        course TEXT PRIMARY KEY, parameters_json TEXT NOT NULL,
+        sample_count INTEGER NOT NULL, trained_time_ms INTEGER NOT NULL,
+        baseline_loss REAL NOT NULL, optimized_loss REAL NOT NULL)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS review_chronology
+                  ON review_logs(card_id,review_time_ms DESC,id DESC)""")
+    # The expression index on ifnull(concept_id,0) does not cover this
+    # ordinary join. Avoid scanning all course cards on every mobile event.
+    db.execute("""CREATE INDEX IF NOT EXISTS srs_concept_history
+                  ON srs_cards(course,concept_id)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS t0_chronology
+                  ON t0_events(qid,at DESC,id DESC)""")
+    if legacy:
+        refresh_legacy(db)
+
+
+def refresh_legacy(db, course=None):
+    """Recalculate derived fields only. Never rewrite historical ratings."""
+    args = () if course is None else (course,)
+    for name, qid in db.execute(
+        "SELECT DISTINCT course,qid FROM t0_events"
+        + ("" if course is None else " WHERE course=?"),
+        args,
+    ):
+        mastery.replay(db, name, qid)
+    for (name,) in db.execute(
+        "SELECT name FROM courses WHERE exam IS NOT NULL AND exam!=''"
+        + ("" if course is None else " AND name=?"),
+        args,
+    ):
+        reschedule(db, name)
+
+
+def parameters(db, course):
+    """Course-local, validated FSRS 6 parameters. No heavy ML dependencies."""
+    row = db.execute(
+        "SELECT parameters_json FROM srs_parameters WHERE course=?", (course,)
+    ).fetchone()
+    if not row:
+        return SCHEDULER.parameters
+    try:
+        return _validated_parameters(row[0])
+    except (TypeError, ValueError, RecursionError, OverflowError):
+        logger.warning("Invalid stored FSRS weights, using default parameters")
+        return SCHEDULER.parameters
+
+
+@lru_cache(maxsize=128)
+def _validated_parameters(encoded):
+    values = json.loads(encoded)
+    if not isinstance(values, list) or not all(
+        type(x) in (int, float) and isfinite(x) for x in values
+    ):
+        raise ValueError("Invalid course FSRS parameters")
+    return Scheduler(parameters=values).parameters
+
+
+@lru_cache(maxsize=128)
+def _personalized(weights, target):
+    return Scheduler(parameters=weights, desired_retention=target, enable_fuzzing=True)
+
+
 def set_evergreen(db, course, args):
     flag = args.get("evergreen")
     if type(flag) is not bool or ("card_id" in args) == ("concept_id" in args):
@@ -96,13 +189,24 @@ def set_evergreen(db, course, args):
     return {"ok": True, key: target, "evergreen": flag}
 
 
-def _scheduler(row):
-    return EVERGREEN if row["evergreen"] else SCHEDULERS.get(row["tier"], SCHEDULER)
+def _scheduler(row, weights=None):
+    base = EVERGREEN if row["evergreen"] else SCHEDULERS.get(row["tier"], SCHEDULER)
+    if weights is None or weights == base.parameters:
+        return base
+    return _personalized(weights, base.desired_retention)
 
 
-def _public_card(db, course, row):
+def _post_exam(exam, zone, now=None):
+    return bool(exam and exam < (now or datetime.now(UTC)).astimezone(zone).date())
+
+
+def _public_card(db, course, row, *, post_exam=None):
     card = dict(row, media=media.for_card(db, course, row["id"]))
-    card["evergreen"] = bool(card.pop("effective_evergreen"))
+    if post_exam is None:
+        post_exam = _post_exam(_exam(db, course), mastery.user_zone())
+    card["manual_evergreen"] = bool(card.pop("effective_evergreen"))
+    card["post_exam"] = post_exam
+    card["evergreen"] = card["manual_evergreen"] or post_exam
     card["desired_retention"] = _scheduler(card).desired_retention
     return card
 
@@ -114,49 +218,222 @@ def _exam(db, course):
     return date.fromisoformat(row[0]) if row[0] else None
 
 
-def _due(card, exam, zone, flagged=False, tier=None):
+def _stored_zone(name):
+    """Recover old timezone labels without relaxing validation of new input."""
+    try:
+        return mastery.user_zone(name)
+    except ValueError:
+        logger.warning("Invalid stored timezone, recovering in UTC")
+        return mastery.user_zone("UTC")
+
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_MAX_REVIEW_MS = drill_filters.MAX_REVIEW_MS
+
+
+def review_instant(milliseconds):
+    """Timestamp shared by history replay and local fitting."""
+    # Reserve space for FSRS's maximum interval of a hundred years.
+    if type(milliseconds) is int and 0 <= milliseconds < _MAX_REVIEW_MS:
+        return _EPOCH + timedelta(milliseconds=milliseconds)
+    logger.warning("Skipping invalid stored review timestamp")
+    return None
+
+
+def _stored_card(raw, cid):
+    """Only derived state is repairable. Never discard the evidence logs."""
+    try:
+        card = Card.from_json(raw)
+        if card.card_id != cid or not card.due.tzinfo:
+            raise ValueError
+        if card.state != State.Review and (type(card.step) is not int or card.step < 0):
+            raise ValueError
+        if card.last_review is not None:
+            if (
+                not card.last_review.tzinfo
+                or card.due < card.last_review
+                or not 0 < card.stability < 1_000_000
+                or not 1 <= card.difficulty <= 10
+            ):
+                raise ValueError
+        elif card.state != State.Learning or card.stability or card.difficulty:
+            raise ValueError
+        return card
+    except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        logger.warning("Rebuilding invalid stored FSRS card state from review logs")
+        return None
+
+
+def retention_at(stability, last_review, when, parameters=None):
+    """Continuous FSRS 6 forgetting curve for sub-day exam projections."""
+    if (
+        type(stability) not in (float, int)
+        or stability <= 0
+        or not isfinite(stability)
+        or not last_review
+    ):
+        return None
+    elapsed = (
+        when.astimezone(UTC) - last_review.astimezone(UTC)
+    ).total_seconds() / 86400
+    decay = -(parameters or SCHEDULER.parameters)[20]
+    factor = 0.9 ** (1 / decay) - 1
+    return (1 + factor * max(0.0, elapsed) / stability) ** decay
+
+
+def retrievability(row, when, parameters=None):
+    """A new card has unknown recall probability, distinct from zero recall."""
+    if not row["stability"]:
+        return None
+    try:
+        last = json.loads(row["fsrs_state_json"]).get("last_review")
+        if last is None:
+            return None
+        instant = datetime.fromisoformat(last)
+        if not instant.tzinfo:
+            raise ValueError
+        return retention_at(row["stability"], instant, when, parameters)
+    except (AttributeError, TypeError, ValueError, OverflowError, RecursionError):
+        # A dashboard read must not take a write lock to repair a card.
+        logger.warning("Skipping unreadable FSRS state in recall projection")
+        return None
+
+
+def exam_readiness(db, course, *, timezone=None, now=None):
+    """Estimate recall without any further study. Never expose card contents."""
+    zone = mastery.user_zone(timezone)
+    now = (now or datetime.now(UTC)).astimezone(UTC)
+    exam = _exam(db, course)
+    target = None
+    if not exam:
+        state = "no_exam"
+    elif _post_exam(exam, zone, now):
+        state = "post_exam"
+    else:
+        cutoff = datetime.combine(exam, time.min, zone).astimezone(UTC)
+        state = "today" if cutoff <= now else "scheduled"
+        target = max(now, cutoff)
+    weights = parameters(db, course)
+    rows = db.execute(
+        f"""SELECT c.stability,c.fsrs_state_json,{_TIER} tier
+            FROM available_cards c WHERE c.course=?
+            AND (c.concept_id IS NULL OR EXISTS(SELECT 1 FROM concepts n
+                WHERE n.id=c.concept_id AND n.course=c.course AND n.active))
+            AND (c.question_id IS NULL OR EXISTS(SELECT 1 FROM active_questions q
+                WHERE q.id=c.question_id AND q.course=c.course))""",
+        (course,),
+    )
+    totals = defaultdict(Counter)
+    for row in rows:
+        current = retrievability(row, now, weights)
+        projected = retrievability(row, target, weights) if target else None
+        for name in ("all", row["tier"] or "unclassified"):
+            totals[name]["cards"] += 1
+            if current is not None:
+                totals[name]["reviewed"] += 1
+                totals[name]["current"] += current
+                totals[name]["projected"] += projected or 0.0
+
+    def summary(group):
+        count, reviewed = group["cards"], group["reviewed"]
+        return dict(
+            cards=count,
+            reviewed=reviewed,
+            unseen=count - reviewed,
+            coverage=reviewed / count if count else 0.0,
+            current_retention=group["current"] / reviewed if reviewed else None,
+            projected_retention=(
+                group["projected"] / reviewed if reviewed and target else None
+            ),
+            # Unseen cards do not artificially inflate the whole-deck estimate.
+            projected_exam_readiness=(
+                group["projected"] / count if count and target else None
+            ),
+        )
+
+    metrics = db.execute(
+        """SELECT count(nullif(l.duration_ms,0)) timed_reviews,
+           avg(nullif(l.duration_ms,0)) mean_solve_ms,
+           count(l.calibration_gap) calibrated_reviews,
+           avg(l.calibration_gap) calibration_gap,
+           avg(abs(l.calibration_gap)) mean_absolute_gap
+           FROM review_logs l JOIN available_cards c ON c.id=l.card_id
+           WHERE c.course=?""",
+        (course,),
+    ).fetchone()
+    return dict(
+        course=course,
+        timezone=zone.key,
+        as_of=now.isoformat(),
+        exam_date=exam.isoformat() if exam else None,
+        projected_at=target.isoformat() if target else None,
+        state=state,
+        personalized=weights != SCHEDULER.parameters,
+        **summary(totals.pop("all", Counter())),
+        by_tier={key: summary(value) for key, value in totals.items()},
+        metrics=dict(metrics),
+    )
+
+
+def _due(card, exam, zone, flagged=False, tier=None, *, level=None):
     """Keep raw FSRS intervals intact for subsequent changes of exam date."""
     start = card.last_review or card.due
     due = start if flagged else card.due
+    # Preserve both failure signals. Not knowing at all gets a shorter step
+    # than a wrong attempt. A lucky answer must be recalled again unaided.
+    if level in (0, 2):
+        limit = timedelta(seconds=30) if level == 0 else timedelta(minutes=5)
+        due = min(due, start + limit)
     if exam:
         cutoff = datetime.combine(exam, time.min, zone).astimezone(UTC)
+        if cutoff <= start:
+            return due.isoformat()
         # Reserve the final tenth of the available window for actual retrieval.
         remaining = (cutoff - start).total_seconds() * 0.9
-        if remaining > 0:
-            seconds = (due - start).total_seconds()
-            if tier == "T0" and cutoff - start <= timedelta(hours=72):
-                seconds *= 0.5
-            due = start + timedelta(seconds=remaining * tanh(seconds / remaining))
-        due = min(due, cutoff - timedelta(microseconds=1))
+        seconds = (due - start).total_seconds()
+        if tier == "T0" and cutoff - start <= timedelta(hours=72):
+            seconds *= 0.5
+        ratio = seconds / remaining
+        # tanh saturates for long intervals, erasing FSRS's native fuzz.
+        # Spread only the compressed tail. A stable per-card draw makes
+        # repeated setup and rescheduling idempotent without a global RNG.
+        if ratio > 1 and remaining >= 60:
+            spread = sha256(str(card.card_id).encode()).digest()[0] / 255
+            remaining *= 1 - 0.10 * spread * min(1, ratio - 1)
+        due = start + timedelta(seconds=remaining * tanh(ratio))
     return due.isoformat()
 
 
-_PRIORITY = """EXISTS(
-    SELECT 1 FROM mock_items dispute WHERE dispute.dispute_priority_log_id=(
-        SELECT max(id) FROM review_logs WHERE card_id=c.id))"""
-
-
-def reschedule(db, course):
+def reschedule(db, course, *, now=None):
     exam = _exam(db, course)
     cards = db.execute(
         f"""
-        SELECT c.id,c.fsrs_state_json,l.timezone,l.flagged OR {_PRIORITY}, {_TIER} FROM srs_cards c
-        LEFT JOIN review_logs l ON l.id=(SELECT max(id) FROM review_logs WHERE card_id=c.id)
+        SELECT c.id,c.fsrs_state_json,l.timezone,l.flagged OR {drill_filters.DISPUTED}, {_TIER},
+        l.mastery_level,{_EVERGREEN} FROM srs_cards c
+        LEFT JOIN review_logs l ON l.id={drill_filters.latest_review("c")}
         WHERE c.course=?""",
         (course,),
     ).fetchall()
-    for cid, raw, zone, flagged, tier in cards:
+    for cid, raw, timezone, flagged, tier, level, evergreen in cards:
+        card = _stored_card(raw, cid)
+        if card is None:
+            _rescore(db, course, _get(db, course, cid), None, True, now=now)
+            continue
+        zone = _stored_zone(timezone)
         due = _due(
-            Card.from_json(raw),
-            exam,
-            ZoneInfo(zone or get_localzone_name()),
+            card,
+            None if evergreen or _post_exam(exam, zone, now) else exam,
+            zone,
             flagged,
             tier,
+            level=level,
         )
-        db.execute("UPDATE srs_cards SET due_at=? WHERE id=?", (due, cid))
+        db.execute(
+            "UPDATE srs_cards SET due_at=? WHERE id=? AND due_at<>?", (due, cid, due)
+        )
 
 
-def _get(db, course, card_id, *, visible=False):
+def _get(db, course, card_id, *, visible=False, post_exam=None):
     if type(card_id) is not int or not 0 < card_id < 2**63:
         raise ValueError("Invalid card id")
     table = "available_cards" if visible else "srs_cards"
@@ -166,10 +443,13 @@ def _get(db, course, card_id, *, visible=False):
     ).fetchone()
     if not row:
         raise LookupError("Unknown card")
-    return _public_card(db, course, row)
+    return _public_card(db, course, row, post_exam=post_exam)
 
 
-def _ensure(db, course, concept, question, kind, front, back, source):
+def _ensure(db, course, concept, question, kind, front, back, source, *, zone=None):
+    zone = zone or mastery.user_zone()
+    exam = _exam(db, course)
+    post_exam = _post_exam(exam, zone)
     existing = db.execute(
         """SELECT id FROM srs_cards WHERE course=? AND ifnull(concept_id,0)=?
         AND ifnull(question_id,0)=? AND card_type=?
@@ -181,7 +461,7 @@ def _ensure(db, course, concept, question, kind, front, back, source):
             "UPDATE srs_cards SET front=?,back=?,source_ref=? WHERE id=?",
             (front, back, source, existing[0]),
         )
-        return _get(db, course, existing[0])
+        return _get(db, course, existing[0], post_exam=post_exam)
     now = datetime.now(UTC)
     card_id = db.execute(
         """INSERT INTO srs_cards(course,concept_id,question_id,card_type,front,back,source_ref,
@@ -199,12 +479,14 @@ def _ensure(db, course, concept, question, kind, front, back, source):
         ),
     ).lastrowid
     card = Card(card_id=card_id, due=now)
-    due = _due(card, _exam(db, course), ZoneInfo(get_localzone_name()))
+    row = _get(db, course, card_id, post_exam=post_exam)
+    due = _due(card, None if row["evergreen"] else exam, zone, tier=row["tier"])
+    row.update(fsrs_state_json=card.to_json(), due_at=due)
     db.execute(
         "UPDATE srs_cards SET fsrs_state_json=?,due_at=? WHERE id=?",
-        (card.to_json(), due, card_id),
+        (row["fsrs_state_json"], due, card_id),
     )
-    return _get(db, course, card_id)
+    return row
 
 
 def _answer(
@@ -218,6 +500,8 @@ def _answer(
     timezone=None,
     day_start=4,
     duration_ms=0,
+    confidence=None,
+    accuracy=None,
     flagged=False,
     attempt_id=None,
     reviewed_at=None,
@@ -234,30 +518,39 @@ def _answer(
         raise ValueError("Expected day_start 0..23")
     if type(duration_ms) is not int or not 0 <= duration_ms < 2**63:
         raise ValueError("Invalid review duration")
-    if timezone is None:
-        timezone = get_localzone_name()
-    try:
-        if not isinstance(timezone, str) or len(timezone) > 100:
-            raise ValueError("Invalid timezone")
-        ZoneInfo(timezone)
-    except (ValueError, ZoneInfoNotFoundError, OSError) as exc:
-        raise ValueError("Invalid IANA timezone") from exc
+    timezone = mastery.user_zone(timezone).key
+    for name, value in (("confidence", confidence), ("accuracy", accuracy)):
+        if value is not None and (
+            type(value) not in (int, float) or not 0 <= value <= 1
+        ):
+            raise ValueError(f"Expected {name} from 0 to 1")
+    # Signed prediction error. Never infer confidence from an assigned grade.
+    gap = (
+        confidence - accuracy
+        if confidence is not None and accuracy is not None
+        else None
+    )
     if not mistake_tag and mastery_level <= 2:
         mistake_tag = ("no_idea", "wrong_method", "guessed")[mastery_level]
     rating = RATINGS[mastery_level]
     cid = row["id"]
     now_ms = int((reviewed_at or datetime.now(UTC)).timestamp() * 1000)
-    correcting = (
-        attempt_id is not None
-        and db.execute(
-            "SELECT 1 FROM review_logs WHERE attempt_id=?", (attempt_id,)
+    previous = (
+        db.execute(
+            "SELECT rating,mastery_level FROM review_logs WHERE attempt_id=?",
+            (attempt_id,),
         ).fetchone()
+        if attempt_id is not None
+        else None
     )
     entry = db.execute(
         """INSERT INTO review_logs(card_id,rating,state,review_time_ms,duration_ms,timezone,
-        day_start,mastery_level,mistake_tag,note,flagged,attempt_id) VALUES(?,?,0,?,?,?,?,?,?,?,?,?)
+        day_start,mastery_level,mistake_tag,note,flagged,attempt_id,confidence,calibration_gap)
+        VALUES(?,?,0,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(attempt_id) DO UPDATE SET rating=excluded.rating,
-          mastery_level=excluded.mastery_level,mistake_tag=excluded.mistake_tag,note=excluded.note
+          mastery_level=excluded.mastery_level,mistake_tag=excluded.mistake_tag,note=excluded.note,
+          confidence=coalesce(excluded.confidence,confidence),
+          calibration_gap=coalesce(excluded.calibration_gap,calibration_gap)
         WHERE card_id=excluded.card_id RETURNING *""",
         (
             cid,
@@ -271,15 +564,32 @@ def _answer(
             note,
             int(flagged),
             attempt_id,
+            confidence,
+            gap,
         ),
     ).fetchone()
     if not entry:
         raise ValueError("Practice card changed")
     if (
+        previous
+        and tuple(previous) == (rating.value, mastery_level)
+        and _stored_card(row["fsrs_state_json"], cid) is not None
+    ):
+        # A repeated confidence action may edit the note, but must not roll
+        # the scheduler's random interval a second time.
+        memory.review(db, course, entry["id"])
+        return _get(
+            db,
+            course,
+            cid,
+            post_exam=_post_exam(_exam(db, course), mastery.user_zone(timezone)),
+        )
+    correcting = bool(previous)
+    if (
         reviewed_at
         and db.execute(
-            "SELECT 1 FROM review_logs WHERE card_id=? AND review_time_ms>? LIMIT 1",
-            (cid, now_ms),
+            "SELECT 1 FROM review_logs WHERE card_id=? AND review_time_ms>? AND review_time_ms<? LIMIT 1",
+            (cid, now_ms, _MAX_REVIEW_MS),
         ).fetchone()
     ):
         correcting = True
@@ -301,57 +611,99 @@ def correct_mock_review(db, course, log_id, level, tag, flagged):
     return _rescore(db, course, _get(db, course, entry["card_id"]), entry, True)
 
 
-def _rescore(db, course, row, entry, correcting):
+def _rescore(db, course, row, entry, correcting, *, now=None):
+    """Increment normally. Replay a single card on corrections or state loss."""
     cid = row["id"]
-    card = Card.from_json(row["fsrs_state_json"])
+    card = None if correcting else _stored_card(row["fsrs_state_json"], cid)
     reps, lapses = row["reps"], row["lapses"]
     # Editing confidence replaces an earlier rating. Only replay that card, and
     # retain the actual timestamps of reviews made since the original attempt.
-    if correcting:
-        card = Card(card_id=cid, due=datetime.fromisoformat(row["created_at"]))
+    if (
+        card is None
+        or type(reps) is not int
+        or type(lapses) is not int
+        or not 0 <= lapses <= reps
+    ):
+        try:
+            created = datetime.fromisoformat(row["created_at"])
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=UTC)
+        except (TypeError, ValueError, OverflowError):
+            created = now or datetime.now(UTC)
+        card = Card(card_id=cid, due=created)
         reps = lapses = 0
-        history = db.execute(
+        history = []
+        for log in db.execute(
             "SELECT * FROM review_logs WHERE card_id=? ORDER BY review_time_ms,id",
             (cid,),
-        ).fetchall()
+        ):
+            when = review_instant(log["review_time_ms"])
+            if when is None:
+                continue
+            if log["rating"] not in (1, 2, 3, 4) or log["mastery_level"] not in range(
+                6
+            ):
+                logger.warning("Skipping invalid historical FSRS rating")
+                continue
+            history.append((log, when))
     else:
-        history = [entry]
-    scheduler = _scheduler(row)
-    for log in history:
+        history = [(entry, review_instant(entry["review_time_ms"]))]
+    latest = history[-1][0] if history else None
+    zone = _stored_zone(latest["timezone"] if latest else None)
+    exam = _exam(db, course)
+    post_exam = _post_exam(exam, zone, now)
+    evergreen = row["manual_evergreen"] or post_exam
+    scheduler = _scheduler(dict(row, evergreen=evergreen), parameters(db, course))
+    for log, when in history:
         state = card.state.value if reps else 0
-        if state != log["state"]:
+        if entry is not None and state != log["state"]:
             db.execute("UPDATE review_logs SET state=? WHERE id=?", (state, log["id"]))
         rating = Rating(log["rating"])
-        when = datetime.fromtimestamp(log["review_time_ms"] / 1000, UTC)
-        card, _ = scheduler.review_card(card, rating, when, log["duration_ms"])
+        duration = log["duration_ms"]
+        if type(duration) is not int or duration < 0:
+            duration = 0
+        card, _ = scheduler.review_card(card, rating, when, duration)
         reps += 1
         lapses += int(state == State.Review.value and rating == Rating.Again)
-    latest = history[-1]
     priority = (
-        correcting
+        latest
+        and latest is not entry
         and db.execute(
             "SELECT 1 FROM mock_items WHERE dispute_priority_log_id=?", (latest["id"],)
         ).fetchone()
     )
     due = _due(
         card,
-        _exam(db, course),
-        ZoneInfo(latest["timezone"]),
-        latest["flagged"] or priority,
+        None if evergreen else exam,
+        zone,
+        latest and (latest["flagged"] or priority),
         row["tier"],
+        level=latest["mastery_level"] if latest else None,
     )
     db.execute(
         """UPDATE srs_cards SET fsrs_state_json=?,due_at=?,stability=?,difficulty=?,
         reps=?,lapses=? WHERE id=?""",
         (card.to_json(), due, card.stability, card.difficulty, reps, lapses, cid),
     )
+    if entry is None:
+        # A schema upgrade repairs derived state only, never learner history.
+        return
+    if latest is None:
+        raise ValueError("Invalid review time")
     # A later review of a different card may now own this concept's rating.
     if (
-        not correcting
-        or not db.execute(
+        row["concept_id"] is not None
+        and not db.execute(
             """SELECT 1 FROM review_logs l JOIN srs_cards c ON c.id=l.card_id
-           WHERE c.course=? AND c.concept_id=? AND l.id>? LIMIT 1""",
-            (course, row["concept_id"], latest["id"]),
+           WHERE c.course=? AND c.concept_id=? AND (l.review_time_ms,l.id)>(?,?)
+           AND l.review_time_ms<? LIMIT 1""",
+            (
+                course,
+                row["concept_id"],
+                latest["review_time_ms"],
+                latest["id"],
+                _MAX_REVIEW_MS,
+            ),
         ).fetchone()
     ):
         db.execute(
@@ -359,7 +711,7 @@ def _rescore(db, course, row, entry, correcting):
             (latest["mastery_level"], row["concept_id"], course),
         )
     memory.review(db, course, entry["id"])
-    return _get(db, course, cid)
+    return _get(db, course, cid, post_exam=post_exam)
 
 
 def record(
@@ -421,16 +773,40 @@ def record(
         front = front or f"怎样判断「{topic['title']}」是否适用？给出关键依据。"
         back = back or (topic["body"] or topic["anchor"] or topic["title"])[:400]
         kind = "check"
-    row = _ensure(db, course, concept_id, question_id, kind, front, back, source)
+    row = _ensure(
+        db,
+        course,
+        concept_id,
+        question_id,
+        kind,
+        front,
+        back,
+        source,
+        zone=mastery.user_zone(kwargs.get("timezone")),
+    )
     if kind == "check":
         db.execute(
             "UPDATE srs_cards SET session_id=? WHERE id=?", (session_id, row["id"])
         )
+    if question_id and kwargs.get("attempt_id") is not None:
+        # Re-reading an assisted attempt on a confidence edit must not turn
+        # its FSRS estimate into an independent success.
+        event = db.execute(
+            """SELECT outcome FROM t0_events WHERE course=? AND qid=?
+               AND kind='grade' AND source_id=?""",
+            (course, question_id, kwargs["attempt_id"]),
+        ).fetchone()
+        if event and type(mastery_level) is int and 0 <= mastery_level <= 5:
+            if event["outcome"] in ("assisted", "red"):
+                mastery_level = min(mastery_level, 1)
+            elif event["outcome"] == "uncertain" and mastery_level > 3:
+                mastery_level = 2
     return _answer(db, course, row, mastery_level, **kwargs)
 
 
-def _flashcards(db, course):
+def _flashcards(db, course, *, timezone=None):
     """At most one source-grounded prompt per concept. Keep previous IDs on rerun."""
+    zone = mastery.user_zone(timezone)
     outline.index(db, course)
     rows = db.execute(
         """
@@ -482,7 +858,17 @@ def _flashcards(db, course):
         )
         back = f"{assess}\n原页依据：{evidence[:400]}"
         cards.append(
-            _ensure(db, course, r["id"], None, kind, front, back, engine.citation(r))
+            _ensure(
+                db,
+                course,
+                r["id"],
+                None,
+                kind,
+                front,
+                back,
+                engine.citation(r),
+                zone=zone,
+            )
         )
     return {"cards": cards}
 
@@ -531,7 +917,7 @@ def _radar(db, course):
     notes = db.execute(
         """SELECT s.concept_id,l.card_id,l.review_time_ms,l.mistake_tag,l.note
            FROM review_logs l JOIN srs_cards s ON s.id=l.card_id
-           WHERE s.course=? AND l.note!='' ORDER BY l.id DESC LIMIT 50""",
+           WHERE s.course=? AND l.note!='' ORDER BY l.review_time_ms DESC,l.id DESC LIMIT 50""",
         (course,),
     )
     return dict(
@@ -542,27 +928,80 @@ def _radar(db, course):
     )
 
 
-def due_cards(db, course, now, limit, only_mistakes=False, min_stars=None, cram=False):
-    """Prioritize T0 red cards and unfinished originals before other due work."""
-    ranking = mastery.priority(cram)
+def _review_order(db, course, now, cram, timezone):
+    """Reuse exam weights before LIMIT without materializing any card body."""
+    from . import priority
+
+    if not db.execute(
+        """SELECT 1 FROM scheduled_cards WHERE course=? AND due_at<=?
+           LIMIT 1 OFFSET 1""",
+        (course, now.isoformat()),
+    ).fetchone():
+        return {}
+    order = {}
+    priorities = {}
+    for task in priority.ranked(
+        db, course, now=now, timezone=timezone, cram=cram, include_topics=True
+    ):
+        # Equally useful tasks keep their original FSRS due order.
+        key = (task.ready_at is not None, task.band, task.score)
+        index = priorities.setdefault(key, len(priorities))
+        if task.question_id:
+            order[f"q{task.question_id}"] = index
+        if task.concept_id:
+            order.setdefault(f"c{task.concept_id}", index)
+    return order
+
+
+def due_cards(
+    db,
+    course,
+    now,
+    limit,
+    only_mistakes=False,
+    min_stars=None,
+    cram=False,
+    *,
+    order=None,
+    timezone=None,
+    post_exam=None,
+):
+    """Keep disputed and flagged reviews ahead of ordinary exam priorities."""
+    if isinstance(now, str):
+        now = datetime.fromisoformat(now)
+    zone = mastery.user_zone(timezone)
+    if post_exam is None:
+        post_exam = _post_exam(_exam(db, course), zone, now)
+    if order is None:
+        order = _review_order(db, course, now, cram, zone.key)
+    ranking = "NULL" if post_exam else mastery.priority(cram)
     return db.execute(
-        f"""WITH due AS MATERIALIZED (
+        f"""WITH work AS MATERIALIZED (
+           SELECT key,value AS position FROM json_each(?)
+        ), due AS MATERIALIZED (
            SELECT c.id, {_TIER} tier FROM scheduled_cards c WHERE c.course=? AND c.due_at<=?
         )
         SELECT c.*, ft.tier, {_EVERGREEN} effective_evergreen, {drill_filters.DISPUTED} AS dispute_priority FROM due ft
         JOIN srs_cards c ON c.id=ft.id
         LEFT JOIN questions q ON q.id=c.question_id AND q.course=c.course
+        LEFT JOIN work w ON w.key=CASE WHEN c.question_id IS NULL
+           THEN 'c'||c.concept_id ELSE 'q'||coalesce(q.parent,q.id) END
         LEFT JOIN t0_mastery tm ON tm.qid=q.id AND tm.course=c.course AND ft.tier='T0'
-        LEFT JOIN review_logs l ON l.id=(SELECT max(id) FROM review_logs WHERE card_id=c.id)
+        LEFT JOIN review_logs l ON l.id={drill_filters.latest_review("c")}
         WHERE (NOT ? OR ft.tier IS NOT 'T2')
           AND (NOT ? OR {drill_filters.RED} OR tm.red_card)
           AND (? IS NULL OR EXISTS(SELECT 1 FROM concepts n
             WHERE n.id=c.concept_id AND n.course=c.course AND n.active AND n.stars>=?))
-        ORDER BY {ranking},dispute_priority DESC,coalesce(l.flagged,0) DESC,c.due_at,c.id LIMIT ?""",
+        ORDER BY {ranking},dispute_priority DESC,coalesce(l.flagged,0) DESC,
+                 CASE WHEN l.flagged THEN l.mastery_level END,
+                 CASE WHEN l.flagged THEN c.due_at END,
+                 CASE WHEN l.flagged THEN c.id END,
+                 w.position IS NULL,w.position,c.due_at,c.id LIMIT ?""",
         (
+            json.dumps(order or {}),
             course,
-            now.isoformat() if isinstance(now, datetime) else now,
-            mastery.outstanding(db, course, cram),
+            now.isoformat(),
+            not post_exam and mastery.outstanding(db, course, cram),
             only_mistakes,
             min_stars,
             min_stars,
@@ -571,54 +1010,88 @@ def due_cards(db, course, now, limit, only_mistakes=False, min_stars=None, cram=
     ).fetchall()
 
 
+def review(db, course, data, *, when=None):
+    """Apply the same self-rating and assistance rules online and offline."""
+    row = _get(db, course, data.get("card_id"), visible=True)
+    level = data.get("mastery_level")
+    effective = mastery.conservative_level(level, data)
+    accuracy = data.get("recall_score")
+    if accuracy is not None:
+        if type(accuracy) not in (int, float) or not 0 <= accuracy <= 1:
+            raise ValueError("Expected recall_score from 0 to 1")
+        if accuracy < 1 and level >= 2:
+            raise ValueError("Partial recall cannot count as a successful review")
+    else:
+        accuracy = float(effective >= 2)
+    when = when or datetime.now(UTC)
+    if row["question_id"]:
+        # A traditional flip-and-rate review is useful FSRS evidence. It is
+        # also a fresh exposure to the solution, so it interrupts a pending
+        # pair of independent passes unless explicitly marked closed-book.
+        outcome = mastery.record(
+            db,
+            course,
+            row["question_id"],
+            level >= 3,
+            dict(data, closed_book=data.get("closed_book", False)),
+            kind="review",
+            now=when,
+        )
+        if outcome in ("assisted", "red") and level > 2 and "closed_book" in data:
+            effective = 1
+    options = {
+        key: data[key] for key in ("mistake_tag", "note", *MEASURES) if key in data
+    }
+    card = _answer(
+        db, course, row, effective, accuracy=accuracy, reviewed_at=when, **options
+    )
+    # The just-inserted log can be older than another offline review.
+    measures = db.execute(
+        """SELECT duration_ms,confidence,calibration_gap
+           FROM review_logs WHERE card_id=? ORDER BY id DESC LIMIT 1""",
+        (row["id"],),
+    ).fetchone()
+    return {"card": card, "metrics": dict(measures)}
+
+
 def dispatch(conn, course, action, data):
+    if action == "exam_readiness":
+        return exam_readiness(conn, course, timezone=data.get("timezone"))
+    if action == "srs_optimize":
+        from .srs_fit import optimize
+
+        return optimize(conn, course)
     if action == "flashcards":
-        return _flashcards(conn, course)
+        return _flashcards(conn, course, timezone=data.get("timezone"))
     if action == "review_queue":
+        zone = mastery.user_zone(data.get("timezone"))
+        now = datetime.now(UTC)
+        post_exam = _post_exam(_exam(conn, course), zone, now)
         limit = data.get("limit", 100)
         if type(limit) is not int or not 1 <= limit <= 500:
             raise ValueError("Expected limit 1..500")
+        cram = mastery.flag(data, "cram_24h_mode")
         cards = due_cards(
             conn,
             course,
-            datetime.now(UTC),
+            now,
             limit,
             *drill_filters.parse(data),
-            cram=mastery.flag(data, "cram_24h_mode"),
+            cram=cram,
+            timezone=zone.key,
+            post_exam=post_exam,
         )
         return {
             "cards": [
                 dict(
-                    _public_card(conn, course, r),
+                    _public_card(conn, course, r, post_exam=post_exam),
                     dispute_priority=bool(r["dispute_priority"]),
                 )
                 for r in cards
             ]
         }
     if action == "review":
-        row = _get(conn, course, data.get("card_id"), visible=True)
-        options = {
-            key: data[key]
-            for key in ("mistake_tag", "note", "timezone", "day_start", "duration_ms")
-            if key in data
-        }
-        level = data.get("mastery_level")
-        card = _answer(conn, course, row, level, **options)
-        if row["question_id"] and (
-            level <= 2
-            or "closed_book" in data
-            or "peeked_answer" in data
-            or "used_hint" in data
-        ):
-            mastery.record(
-                conn,
-                course,
-                row["question_id"],
-                level >= 3,
-                dict(data, closed_book=data.get("closed_book", False)),
-                kind="review",
-            )
-        return {"card": card}
+        return review(conn, course, data)
     if action == "mistake_radar":
         return _radar(conn, course)
     raise ValueError("Unknown SRS action")
@@ -629,12 +1102,13 @@ def export_anki(conn, course):
     import genanki
 
     def stable_id(kind):
+        # Keep v5 identifiers: importing a rebranded deck updates existing notes.
         key = f"cram-coach/{kind}/{course}".encode()
         return int.from_bytes(sha256(key).digest()[:6], "big") or 2
 
     model = genanki.Model(
         stable_id("model"),
-        f"Cram Coach · {course}",
+        f"NaiWa Coach · {course}",
         fields=[dict(name=x) for x in ("Front", "Back", "Source")],
         templates=[
             dict(
@@ -644,7 +1118,7 @@ def export_anki(conn, course):
             )
         ],
     )
-    deck = genanki.Deck(stable_id("deck"), course)
+    deck = genanki.Deck(stable_id("deck"), f"NaiWa Coach::{course}")
     pictures = {}
     for row in conn.execute(
         "SELECT id,front,back,source_ref FROM available_cards WHERE course=? ORDER BY id",

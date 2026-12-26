@@ -20,6 +20,17 @@ def sentinel(tmp_path):
     return call
 
 
+def reach_variant(sentinel, sid):
+    for answer, phase in (
+        ("我会先读请求行", "setup"),
+        ("方法和请求路径在第一行", "solve"),
+        ("GET\n/guide\nbulletin.example", "variant"),
+    ):
+        reply = sentinel("tutor_reply", session_id=sid, message=answer)
+        assert reply["phase"] == phase
+    return reply
+
+
 def test_sentinel_is_scoped_idempotent_and_clearable(sentinel, tmp_path):
     assert sentinel("demo") == {"Sentinel": {"existing": True}}
     courses = service.handle(tmp_path, "courses")["courses"]
@@ -66,7 +77,7 @@ def test_problem_first_weighted_checks_and_replay(sentinel, message, score, mark
     assert "（2分）" not in str(first)
     assert "passed" not in first
     sid = first["session"]["id"]
-    reply = sentinel("tutor_reply", session_id=sid, message="我会先读请求行")
+    reply = reach_variant(sentinel, sid)
     assert "answer" not in reply["variant"] and reply["variant"]["verified"] is True
     matrix = reply["blocks"][0]
     assert matrix["columns"] == ["原理", "特征", "防护"]
@@ -93,7 +104,21 @@ def test_case_and_evidence_templates(sentinel):
         first = sentinel("lesson_start", id=node["id"])
         assert first["problem"]["snippet"]["language"] == lang
         sid = first["session"]["id"]
-        sentinel("tutor_reply", session_id=sid, message="先核对适用范围")
+        for message in (
+            [
+                "登记来源",
+                "材料有接收和移交记录",
+                "登记来源；只读保全；校验副本；记录交接",
+            ]
+            if lang == "log"
+            else [
+                "核对权限",
+                "只有受理组可以查看原始记录",
+                "无权查看原始记录；仅分享经批准的汇总数；留存分享记录",
+            ]
+        ):
+            step = sentinel("tutor_reply", session_id=sid, message=message)
+        assert step["phase"] == "variant"
         result = sentinel("tutor_reveal", session_id=sid)
         assert result["passed"] is False and result["grading"]["score"] == 0
         assert expected in [r["reference"] for r in result["grading"]["rubric"]]
@@ -164,8 +189,10 @@ def test_linked_source_is_revealed_after_prediction_only(tmp_path):
     first = service.handle(tmp_path, "lesson_start", "Lab", id=1)
     assert "preserved" not in str(first) and "未公开解析" not in str(first)
     sid = first["session"]["id"]
+    for message in ("核对编号", "复核时仅使用副本"):
+        service.handle(tmp_path, "tutor_reply", "Lab", session_id=sid, message=message)
     next_step = service.handle(
-        tmp_path, "tutor_reply", "Lab", session_id=sid, message="核对编号"
+        tmp_path, "tutor_reply", "Lab", session_id=sid, message="核对编号；保留副本"
     )
     assert next_step["blocks"][0]["rows"][0]["cells"] == [
         "逐项比对",
@@ -183,7 +210,7 @@ def test_linked_source_is_revealed_after_prediction_only(tmp_path):
 def test_stale_success_flag_cannot_override_a_zero_grade(sentinel, tmp_path):
     first = sentinel("lesson_start", id=sentinel.sample["concept_id"])
     sid = first["session"]["id"]
-    sentinel("tutor_reply", session_id=sid, message="观察报文")
+    reach_variant(sentinel, sid)
     sentinel("tutor_reveal", session_id=sid)
     with closing(connect(tmp_path)) as db, db:
         db.execute(

@@ -85,6 +85,7 @@ import type {
   TutorTurn,
 } from '@/lib/types';
 import { cn, getLocalTimezone } from '@/lib/utils';
+import { gateControls, gatePlaceholder, problemStages } from '@/lib/stepwise';
 import { playSound } from '@/lib/prismSound';
 import { StreamMarkdown } from '@/components/ui/StreamMarkdown';
 import { SourcePill } from '@/components/ui/PromptKit';
@@ -283,6 +284,9 @@ export function TutorView({
   const [step2Tag, setStep2Tag] = useState<MistakeTag | ''>('');
   const [selectedPrereqId, setSelectedPrereqId] = useState<number | ''>('');
   const [stepStartedAt, setStepStartedAt] = useState(() => Date.now());
+  const stepTimerKey = useRef('');
+  const [confidence, setConfidence] = useState<number | ''>('');
+  const [sourceSessionId, setSourceSessionId] = useState<number | null>(null);
 
   // Layout panels
   const [outlineMobileOpen, setOutlineMobileOpen] = useState(false);
@@ -383,7 +387,13 @@ export function TutorView({
           String(res.session.id),
         );
       }
-      setStepStartedAt(Date.now());
+      // Hints, formula and setup are part of one solve, not fresh attempts.
+      const key = `${course}:${res.session.id}:${res.session.current_step}`;
+      if (stepTimerKey.current !== key) {
+        stepTimerKey.current = key;
+        setStepStartedAt(Date.now());
+        setConfidence('');
+      }
       if (res.pages?.length && activePageId === null) {
         setActivePageId(res.pages[0]);
       }
@@ -394,7 +404,7 @@ export function TutorView({
         });
       }, 60);
     },
-    [activePageId, onDueCountChange],
+    [activePageId, course, selectedConceptId, onDueCountChange],
   );
 
   // V5-02: Auto-close mobile source sheet when crossing back to desktop viewport
@@ -432,6 +442,9 @@ export function TutorView({
 
     let cancelled = false;
     setLoadingTutor(true);
+    setSourceSessionId(null);
+    setMobileSourceOpen(false);
+    setConfidence('');
     setReplyText('');
     setVariantPhoto(null);
     setVariantSubmitError(null);
@@ -549,8 +562,17 @@ export function TutorView({
   const activeCoachMode = useStore(ui.coachModes.forCourse(course));
   const isProblemFirst = tutor?.flow === 'problem_first';
   const problemPhase = tutor?.phase ?? tutor?.step_name;
+  const problemStageIndex = Math.max(0, problemStages.findIndex((stage) => stage.id === problemPhase));
+  const gate = gateControls(tutor);
+  const sourceAvailable = !loadingTutor && Boolean(tutor) && (!gate.waiting || sourceSessionId === tutor?.session.id);
+  const sourceVisible = sourceAvailable && sourcePaneOpen;
 
-  const handleOpenCitation = (pageId: number, cite?: string) => {
+  const handleOpenCitation = async (pageId: number, cite?: string) => {
+    if (submitting || loadingTutor || !tutor) return;
+    if (gate.waiting && !sourceAvailable) {
+      if (!await runTutorWrite('tutor_hint', { peeked_answer: true })) return;
+      setSourceSessionId(tutor.session.id);
+    }
     setActivePageId(pageId);
     setHighlightCite(cite ?? null);
     setSourcePaneOpen(true);
@@ -567,6 +589,7 @@ export function TutorView({
     if (!tutor) return false;
     const payload = {
       course,
+      timezone: getLocalTimezone(),
       session_id: tutor.session.id,
       ...(lastTurnId !== undefined ? { last_turn_id: lastTurnId } : {}),
       ...extra,
@@ -617,7 +640,7 @@ export function TutorView({
         }
         setVariantSubmitError(null);
         applyTutorResponse(res!);
-        onRefreshOutline().catch(() => {});
+        if (!gate.waiting || problemPhase === 'solve') onRefreshOutline().catch(() => {});
         return true;
       } finally {
         setSubmitting(false);
@@ -655,7 +678,7 @@ export function TutorView({
         }
       }
       applyTutorResponse(res);
-      if (action === 'tutor_reply' && (tutor.session.current_step === 5 || isProblemFirst) && !inDetour) {
+      if (action === 'tutor_reply' && (tutor.session.current_step === 5 || problemPhase === 'solve' || problemPhase === 'variant') && !inDetour) {
         await onRefreshOutline();
       }
       return true;
@@ -690,9 +713,9 @@ export function TutorView({
     if (hasPhoto && variantPhoto) {
       extra.media_id = variantPhoto.id;
     }
-    if (tutor.session.current_step === 2 && !inDetour) {
-      extra.timezone = getLocalTimezone();
+    if ((tutor.session.current_step === 2 || (gate.waiting && problemPhase === 'solve')) && !inDetour) {
       extra.duration_ms = Math.max(0, Date.now() - stepStartedAt);
+      if (confidence !== '') extra.confidence = confidence;
       if (step2Mastery !== null) extra.mastery_level = step2Mastery;
       if (step2Tag) extra.mistake_tag = step2Tag;
     }
@@ -700,19 +723,17 @@ export function TutorView({
     // V5-01: Do NOT clear draft text or attached photo until server confirms success.
     // Handwritten variant replies ALWAYS route through async start(task="tutor_reply").
     const ok = await runTutorWrite('tutor_reply', extra, {
-      useAsyncIfOnline: isOnlineModel,
+      useAsyncIfOnline: isOnlineModel && (!gate.waiting || problemPhase === 'solve'),
       forceAsync: hasPhoto,
     });
     if (!ok) return;
 
     setReplyText('');
+    setConfidence('');
     setStep2Mastery(null);
     setStep2Tag('');
     setSelectedPrereqId('');
     if (hasPhoto || forceTextOnly) setVariantPhoto(null);
-    if (isProblemFirst && problemPhase === 'variant') {
-      onRefreshOutline().catch(() => {});
-    }
   };
 
   const handleRetryConceptLesson = async () => {
@@ -1270,11 +1291,13 @@ export function TutorView({
             </button>
             <button
               type="button"
-              onClick={() => setMobileSourceOpen(true)}
+              onClick={() => activePageId !== null && handleOpenCitation(activePageId)}
               className="lg:hidden inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] cursor-pointer"
             >
               <FileText className="size-3.5 text-[var(--accent)]" />
-              <span>{lang === 'zh' ? '查看原页' : 'Source Page'}</span>
+              <span>{gate.waiting
+                ? lang === 'zh' ? '查看原页（记为参阅）' : 'Open source (assisted)'
+                : lang === 'zh' ? '查看原页' : 'Source Page'}</span>
             </button>
           </div>
         ) : null}
@@ -1282,11 +1305,11 @@ export function TutorView({
         <div
           className={cn(
             'grid gap-4 items-start',
-            !zenMode && sourcePaneOpen ? 'lg:grid-cols-[minmax(300px,0.88fr)_minmax(0,1.38fr)]' : 'grid-cols-1',
+            !zenMode && sourceVisible ? 'lg:grid-cols-[minmax(300px,0.88fr)_minmax(0,1.38fr)]' : 'grid-cols-1',
           )}
         >
           {/* Desktop Left Column: Original Page Source Preview */}
-          {!zenMode && sourcePaneOpen ? (
+          {!zenMode && sourceVisible ? (
             <div className="hidden lg:block sticky top-20 h-[calc(100vh-96px)]">
               <SourcePane
                 course={course}
@@ -1317,7 +1340,7 @@ export function TutorView({
                     {treePaneOpen ? <PanelLeftClose className="size-4" /> : <ListTree className="size-4" />}
                   </button>
                 ) : null}
-                {!zenMode && !sourcePaneOpen ? (
+                {!zenMode && !sourceVisible && sourceAvailable ? (
                   <button
                     type="button"
                     onClick={() => setSourcePaneOpen(true)}
@@ -1547,17 +1570,9 @@ export function TutorView({
               >
                 <div className="flex items-center gap-1 overflow-x-auto">
                   {isProblemFirst
-                    ? (
-                        [
-                          { id: 'intuition', zh: '1 第一眼直觉', en: '1 Intuition' },
-                          { id: 'variant', zh: '2 原页推导 & 变式', en: '2 Derive & Variant' },
-                          { id: 'graded', zh: '3 逐行核分', en: '3 Line Grade' },
-                        ] as const
-                      ).map((p, idx) => {
-                        const order = ['intuition', 'variant', 'graded'];
-                        const curIdx = Math.max(0, order.indexOf(problemPhase || 'intuition'));
-                        const active = idx === curIdx;
-                        const done = idx < curIdx || (idx === 2 && problemPhase === 'graded');
+                    ? problemStages.map((p, idx) => {
+                        const active = idx === problemStageIndex;
+                        const done = idx < problemStageIndex || problemPhase === 'graded';
                         return (
                           <div key={p.id} className="flex items-center gap-1 shrink-0">
                             <span
@@ -1572,7 +1587,7 @@ export function TutorView({
                             >
                               {lang === 'zh' ? p.zh : p.en}
                             </span>
-                            {idx < 2 ? <ChevronRight className="size-3.5 text-[var(--line-strong)]" /> : null}
+                            {idx < problemStages.length - 1 ? <ChevronRight className="size-3.5 text-[var(--line-strong)]" /> : null}
                           </div>
                         );
                       })
@@ -1758,7 +1773,9 @@ export function TutorView({
                         className="inline-flex items-center gap-1 rounded-full border border-[var(--line)] bg-[var(--card)] px-2.5 py-0.5 text-[10px] font-medium text-[var(--accent)] cursor-pointer"
                       >
                         <FileText className="size-2.5" />
-                        <span>{lang === 'zh' ? '定位原页' : 'Open Page'}</span>
+                        <span>{gate.waiting
+                          ? lang === 'zh' ? '定位原页（记为参阅）' : 'Open page (assisted)'
+                          : lang === 'zh' ? '定位原页' : 'Open Page'}</span>
                       </button>
                     </div>
                   ) : null}
@@ -2303,13 +2320,13 @@ export function TutorView({
                       ) : (
                         <>
                           {/* Controls row for Step 2 or Detour */}
-                          {inDetour || currentStep === 2 ? (
+                          {inDetour || currentStep === 2 || gate.waiting ? (
                             <div className="flex flex-wrap items-center justify-between gap-2 pb-1">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <button
                                   type="button"
                                   data-testid="tutor-hint-btn"
-                                  disabled={submitting || (isProblemFirst && (tutor.session.hint_tier ?? 0) >= 2)}
+                                  disabled={submitting || (isProblemFirst && !inDetour && !gate.canHint)}
                                   onClick={handleHint}
                                   className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--warn)]/40 bg-[var(--warn-tint)] px-3 py-1.5 text-xs font-semibold text-[var(--warn)] hover:brightness-95 transition-all cursor-pointer disabled:opacity-50"
                                 >
@@ -2322,7 +2339,7 @@ export function TutorView({
                                         : `Hint (${Math.min(2, (tutor.session.hint_tier ?? 0) + 1)}/2)`}
                                   </span>
                                 </button>
-                                {!inDetour ? (
+                                {!inDetour && gate.canReveal ? (
                                   <button
                                     type="button"
                                     data-testid="tutor-reveal-btn"
@@ -2331,32 +2348,59 @@ export function TutorView({
                                     className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--side)] px-3 py-1.5 text-xs font-medium text-[var(--mute)] hover:text-[var(--ink)] transition-colors cursor-pointer disabled:opacity-60"
                                   >
                                     <Eye className="size-3.5" />
-                                    <span>{lang === 'zh' ? '直接看答案' : 'Reveal Answer'}</span>
+                                    <span>{gate.waiting && problemPhase !== 'solve'
+                                      ? lang === 'zh' ? '只跳过这一步' : 'Skip this step'
+                                      : lang === 'zh' ? '直接看答案' : 'Reveal Answer'}</span>
+                                  </button>
+                                ) : null}
+                                {!inDetour && gate.canSpeedrun ? (
+                                  <button
+                                    type="button"
+                                    data-testid="tutor-speedrun-btn"
+                                    disabled={submitting}
+                                    onClick={() => runTutorWrite('tutor_next', { tutor_mode: 'speedrun' })}
+                                    className="inline-flex items-center gap-1.5 rounded-xl border border-[var(--accent)]/40 bg-[var(--tint)] px-3 py-1.5 text-xs font-semibold text-[var(--accent)] cursor-pointer disabled:opacity-60"
+                                  >
+                                    <Eye className="size-3.5" />
+                                    <span>{lang === 'zh' ? '考前速通（记为看过）' : 'Exam speedrun (assisted)'}</span>
                                   </button>
                                 ) : null}
                               </div>
 
-                              {!inDetour ? (
+                              {!inDetour && (!gate.waiting || problemPhase === 'solve') ? (
                                 <div className="flex flex-wrap items-center gap-1.5">
                                   <select
-                                    aria-label={lang === 'zh' ? '自评掌握度' : 'Mastery level'}
-                                    value={step2Mastery === null ? '' : String(step2Mastery)}
-                                    onChange={(e) =>
-                                      setStep2Mastery(
-                                        e.target.value === ''
-                                          ? null
-                                          : (Number(e.target.value) as MasteryLevel),
-                                      )
-                                    }
+                                    aria-label={lang === 'zh' ? '答对的把握' : 'Confidence'}
+                                    value={confidence}
+                                    onChange={(e) => setConfidence(e.target.value === '' ? '' : Number(e.target.value))}
                                     className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-xs text-[var(--ink)]"
                                   >
-                                    <option value="">{lang === 'zh' ? '掌握度（自动）' : 'Mastery (Auto)'}</option>
-                                    {MASTERY_LEVELS.map((m) => (
-                                      <option key={m.level} value={m.level}>
-                                        {lang === 'zh' ? m.zh : m.en}
-                                      </option>
+                                    <option value="">{lang === 'zh' ? '答对的把握（可选）' : 'Confidence (optional)'}</option>
+                                    {[0, 25, 50, 75, 100].map((n) => (
+                                      <option key={n} value={n / 100}>{n}%</option>
                                     ))}
                                   </select>
+                                  {!gate.waiting ? (
+                                    <select
+                                      aria-label={lang === 'zh' ? '自评掌握度' : 'Mastery level'}
+                                      value={step2Mastery === null ? '' : String(step2Mastery)}
+                                      onChange={(e) =>
+                                        setStep2Mastery(
+                                          e.target.value === ''
+                                            ? null
+                                            : (Number(e.target.value) as MasteryLevel),
+                                        )
+                                      }
+                                      className="rounded-lg border border-[var(--line)] bg-[var(--paper)] px-2 py-1 text-xs text-[var(--ink)]"
+                                    >
+                                      <option value="">{lang === 'zh' ? '掌握度（自动）' : 'Mastery (Auto)'}</option>
+                                      {MASTERY_LEVELS.map((m) => (
+                                        <option key={m.level} value={m.level}>
+                                          {lang === 'zh' ? m.zh : m.en}
+                                        </option>
+                                      ))}
+                                    </select>
+                                  ) : null}
                                   <select
                                     aria-label={lang === 'zh' ? '错因标签' : 'Mistake tag'}
                                     value={step2Tag}
@@ -2516,6 +2560,8 @@ export function TutorView({
                                       ? lang === 'zh'
                                         ? `回答先修补课问题（答对即弹栈回主线）...`
                                         : 'Answer the detour question to pop back...'
+                                      : gate.waiting
+                                        ? gatePlaceholder(problemPhase, lang === 'zh')
                                       : isProblemFirst && problemPhase === 'variant'
                                         ? lang === 'zh'
                                           ? '逐行写出变式解法（也可上传手写照片）...'
@@ -2773,7 +2819,7 @@ export function TutorView({
 
       {/* Mobile Source Bottom Drawer (portaled outside [data-drawer-canvas]) */}
       <VaulDrawerShell
-        open={mobileSourceOpen}
+        open={mobileSourceOpen && sourceAvailable}
         onClose={() => setMobileSourceOpen(false)}
         overlayId="tutor-mobile-source"
         side="bottom"

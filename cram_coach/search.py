@@ -2,6 +2,7 @@
 
 from pathlib import Path
 import hashlib
+import json
 import os
 import tempfile
 
@@ -10,27 +11,31 @@ from .documents import PDF_LOCK
 
 
 def search(db, course, query, limit=20):
+    from .retrieval import rank, window
+
+    if not isinstance(query, str):
+        raise ValueError("Expected search text")
     term = query.strip()
-    if not term or len(term) > 500 or "\0" in term:
+    if not term or len(term) > 500 or "\0" in term or limit <= 0:
         return []
-    cols = "p.id,p.title,p.anchor,p.filename,p.num,p.ocr,p.body"
-    boost = "(instr(lower(p.title),lower(?))>0)*4+(instr(lower(p.anchor),lower(?))>0)*2"
-    if len(term) < 3:
-        sql = f"""SELECT {cols} FROM active_pages p WHERE p.course=? AND
-          (instr(lower(p.title),lower(?)) OR instr(lower(p.anchor),lower(?)) OR instr(lower(p.body),lower(?)))
-          ORDER BY ({boost}) DESC,p.id LIMIT ?"""
-        args = (course, term, term, term, term, term, limit)
-    else:
-        sql = f"""SELECT {cols} FROM idx JOIN active_pages p ON p.id=idx.rowid
-            WHERE idx MATCH ? AND p.course=? ORDER BY ({boost}) DESC,bm25(idx,5,3,1),p.id LIMIT ?"""
-        args = ('"' + term.replace('"', '""') + '"', course, term, term, limit)
+    passages = {}
+    scores, terms = rank(db, course, term, passages=passages)
+    selected = sorted(scores, key=lambda pid: (-scores[pid], pid))[:limit]
+    if not selected:
+        return []
+    rows = db.execute(
+        """SELECT p.id,p.title,p.anchor,p.filename,p.num,p.ocr,p.body
+        FROM json_each(?) ids CROSS JOIN active_pages p ON p.id=ids.value
+        WHERE p.course=? ORDER BY ids.key""",
+        (json.dumps(selected), course),
+    )
     results = []
-    for row in db.execute(sql, args):
+    for row in rows:
         doc = dict(row)
-        body = doc.pop("body")
-        pos = max(0, body.lower().find(term.lower()) - 70)
+        body = doc.pop("body") or ""
         doc.update(
-            excerpt=body[pos : pos + 200], cite=f"({row['filename']} p.{row['num']})"
+            excerpt=window(body, terms, 200, offset=passages.get(row["id"], 0)),
+            cite=f"({row['filename']} p.{row['num']})",
         )
         results.append(doc)
     return results
@@ -69,14 +74,14 @@ def regular(root, path):
 
 
 def preview(db, data, course, pid):
-    from . import papers
+    from . import ingest, papers
 
     p = page(db, course, pid)
     if not p["current"] or papers.sealed(db, pid):
         return None
     if db.execute(
-        "SELECT 1 FROM questions WHERE page_id=? AND label='' AND (answer!='' OR analysis!='')",
-        (pid,),
+        "SELECT 1 FROM questions WHERE page_id=? AND label IN ('',?) AND (answer!='' OR analysis!='')",
+        (pid, ingest.OCR_LABEL),
     ).fetchone():
         return None
     if db.execute(

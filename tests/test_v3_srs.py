@@ -40,7 +40,7 @@ def test_levels_and_durable_logs(run, tmp_path):
     assert Card.from_json(current["fsrs_state_json"]).state == State.Relearning
     with closing(connect(tmp_path)) as db:
         logs = db.execute("SELECT * FROM review_logs ORDER BY id").fetchall()
-        assert [row["rating"] for row in logs] == [1, 1, 1, 2, 3, 4, 1]
+        assert [row["rating"] for row in logs] == [1, 1, 2, 2, 3, 4, 1]
         assert logs[0]["state"] == 0 and logs[-1]["state"] == 2
         assert logs[0]["review_time_ms"] > 10**12
         assert logs[0]["timezone"] == "Asia/Shanghai" and logs[0]["day_start"] == 4
@@ -73,8 +73,14 @@ def test_exam_compression_is_reversible_and_timezone_aware(run, tmp_path):
     run("setup", exam="")
     assert due() == raw.due
     run("setup", exam="2020-01-01")
-    assert due() < datetime(2020, 1, 1, tzinfo=zone)
-    assert card["id"] in {r["id"] for r in run("review_queue")["cards"]}
+    assert due() == raw.due
+    assert card["id"] not in {r["id"] for r in run("review_queue")["cards"]}
+    reviewed = run("review", card_id=card["id"], mastery_level=5, timezone=zone.key)[
+        "card"
+    ]
+    assert reviewed["post_exam"] and reviewed["evergreen"]
+    assert reviewed["desired_retention"] == 0.8
+    assert datetime.fromisoformat(reviewed["due_at"]) > datetime.now(UTC)
 
 
 def test_queue_scope_and_validation_rollback(run, tmp_path):

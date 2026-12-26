@@ -10,7 +10,7 @@ from pathlib import Path
 from .db import DEFAULT
 from .learn import ACTIONS, TASKS
 from .service import anki_package, handle, model
-from . import mock_exam, srs, tutor
+from . import course_lifecycle, mock_exam, srs, time_machine, tutor
 
 
 class Parser(argparse.ArgumentParser):
@@ -22,7 +22,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def arguments():
-    p = Parser(prog="cram-coach")
+    p = Parser(prog="naiwa-coach")
 
     def common(q):
         q.add_argument("--data-dir", type=Path, default=argparse.SUPPRESS)
@@ -34,13 +34,35 @@ def arguments():
     base = (
         "mcp serve demo demo_clear courses setup ingest ingest_preview doctor settings check_update status next submit-intuition "
         "grade confidence variant tag cheatsheet search info issues ask page graph export-anki "
-        "sync folders tree index coach_mode overview dashboard exam_lock paper_sources paper_split"
+        "sync folders tree index coach_mode overview dashboard exam_lock paper_sources paper_split "
+        "practice_reveal drill t0_mastery t0_attempt"
     ).split()
     for name in base + sorted(
-        ACTIONS | TASKS | tutor.ACTIONS | mock_exam.ACTIONS | srs.ACTIONS
+        ACTIONS
+        | TASKS
+        | tutor.ACTIONS
+        | mock_exam.ACTIONS
+        | srs.ACTIONS
+        | course_lifecycle.ACTIONS
+        | time_machine.ACTIONS
+        | {"course_status"}
     ):
         q = commands.add_parser(name, aliases=["plan"] if name == "panorama" else [])
         common(q)
+        if name == "backup_health":
+            q.add_argument("--retry", action="store_true")
+        if name == "snapshot_restore":
+            q.add_argument("snapshot_id")
+            q.add_argument("--confirm", required=True, action="store_true")
+        if name == "course_rename":
+            q.add_argument("new_name")
+        if name == "course_status":
+            q.add_argument("status", choices=("active", "archived"))
+            q.add_argument("--term")
+        if name == "course_delete":
+            q.add_argument("--confirm", required=True, help="Exact course name")
+        if name == "course_undo":
+            q.add_argument("undo_id")
         if name == "export-anki":
             q.add_argument("-o", "--output", type=Path)
         if name == "ingest_preview":
@@ -61,10 +83,51 @@ def arguments():
                 q.add_argument("message", nargs="?")
             if name == "tutor_followup":
                 q.add_argument("message")
-        if name == "review_queue":
+        if name in {"review_queue", "t0_mastery"}:
             q.add_argument("--limit", type=int)
+        if name == "drill":
+            q.add_argument("--question-id", type=int)
+            q.add_argument("--concept-id", type=int)
+        if name == "t0_attempt":
+            q.add_argument("qid", type=int)
+            q.add_argument("--correct", action=argparse.BooleanOptionalAction)
+            q.add_argument("--duration-ms", type=int)
+            q.add_argument("--confidence", type=float)
+        if name in {"review", "t0_attempt"}:
+            q.add_argument("--closed-book", action=argparse.BooleanOptionalAction)
+            for flag in ("--used-hint", "--peeked-answer", "--uncertain"):
+                q.add_argument(flag, action="store_true", default=None)
         if name == "review":
             q.add_argument("card_id", type=int)
+            q.add_argument("--recall-score", type=float)
+        if name == "practice_reveal":
+            q.add_argument("id", type=int)
+        if name in {"lesson_start", "tutor_next"}:
+            q.add_argument("--tutor-mode", choices=("gated", "speedrun"))
+        if name in {
+            "practice_reveal",
+            "lesson_start",
+            "tutor_next",
+            "tutor_state",
+            "exam_readiness",
+            "flashcards",
+            "next",
+            "status",
+            "priority_queue",
+            "panorama",
+            "overview",
+            "dashboard",
+            "review_queue",
+            "practice",
+            "submit-intuition",
+            "mock_create",
+            "mock_submit",
+            "mock_adjudicate",
+            "t0_mastery",
+            "t0_attempt",
+            "drill",
+        }:
+            q.add_argument("--timezone")
         if name in {"grade", "tutor_reply", "review"}:
             q.add_argument(
                 "--mastery-level", type=int, choices=range(6), required=name == "review"
@@ -74,6 +137,7 @@ def arguments():
             q.add_argument("--timezone")
             q.add_argument("--day-start", type=int)
             q.add_argument("--duration-ms", type=int)
+            q.add_argument("--confidence", type=float)
         if name == "mock_create":
             q.add_argument("--mode", choices=["closed", "open"])
             q.add_argument("--blueprint", type=json.loads)
@@ -114,10 +178,22 @@ def arguments():
             q.add_argument("--daily-hours", type=float)
         if name == "coach_mode":
             q.add_argument("coach_mode", choices=["strict", "free"], nargs="?")
-        if name == "overview":
+        if name in ("overview", "priority_queue", "panorama"):
             q.add_argument("--minutes", type=int)
+        if name == "priority_queue":
+            q.add_argument("--energy", choices=("normal", "minimum", "rescue"))
+        if name in {
+            "priority_queue",
+            "t0_attempt",
+            "t0_mastery",
+            "drill",
+            "panorama",
+            "dashboard",
+        }:
+            q.add_argument("--cram-24h-mode", action="store_true")
         if name in ("ingest", "sync", "index", "paper_split"):
             q.add_argument("--index-mode", choices=["auto", "directory", "ai"])
+            q.add_argument("--recognize-scans", action=argparse.BooleanOptionalAction)
             q.add_argument("--offline", action="store_true")
         if name == "paper_split":
             q.add_argument("--file-id", type=int)
@@ -303,7 +379,7 @@ def main():
             action = "ask"
         if action == "export-anki":
             name = re.sub(r"[^\w-]", "_", course)
-            output = a.get("output", Path(name + ".apkg"))
+            output = a.get("output", Path(f"naiwa-coach-{name}.apkg"))
             package = anki_package(data, course)
             output.write_bytes(package)
             result = dict(file=str(output), bytes=len(package))

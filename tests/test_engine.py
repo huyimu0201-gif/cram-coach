@@ -51,10 +51,12 @@ def test_all_stages(session):
         with pytest.raises(ValueError):
             run("submit-intuition", intuition=bad)
     s = run("submit-intuition", intuition="larger")
-    assert s["step"] == 4 and "S = a × b" in s["derivation"][0]
+    assert s["step"] == 4 and "起始公式" in s["derivation"][0]
+    assert "S = a × b" not in str(s) and not s["anchor"]
     with pytest.raises(ValueError):
         run("next")
     s = run("grade", answer="11")
+    assert "S = a × b" in s["derivation"][0]
     assert s["step"] == 5 and s["graded_score"] == 0 and "✗" in s["feedback"][0]
     assert s["mistake_tag"] == "calculation" and s["mistakes"] == 1
     assert s["answer"] == "12" and "larger" in s["review"]

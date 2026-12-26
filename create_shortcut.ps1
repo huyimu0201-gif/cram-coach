@@ -14,7 +14,7 @@ foreach ($file in $launcher, $icon) {
 }
 $directory = Get-Item -LiteralPath $Destination
 if (-not $directory.PSIsContainer) { throw 'Choose a destination directory.' }
-$path = Join-Path $directory.FullName 'Cram Coach 5.0.lnk'
+$path = Join-Path $directory.FullName 'NaiWa Coach 5.0.lnk'
 if ((Test-Path -LiteralPath $path) -and -not $Force) {
     throw 'Shortcut already exists. Use -Force to replace it.'
 }
@@ -25,6 +25,6 @@ $shortcut.TargetPath = $launcher
 $shortcut.Arguments = ''
 $shortcut.WorkingDirectory = $PSScriptRoot
 $shortcut.IconLocation = "$icon,0"
-$shortcut.Description = 'Cram Coach 5.0'
+$shortcut.Description = 'NaiWa Coach 5.0'
 $shortcut.Save()
 Get-Item -LiteralPath $path

@@ -39,6 +39,67 @@ _DENIAL = re.compile(
     r"(?:再|用|应|该|可|能|必|要|先|去|进行|已|需|允许|须|是|\s)*$",
     re.I,
 )
+_SUPERSCRIPT = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁻", "0123456789-")
+_SUBSCRIPT = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
+_MATH_CHARS = re.compile(r"^[A-Za-zΑ-ω0-9.+*/^_()=<>!-]+$")
+_CJK_GAP = re.compile(
+    r"(?<=[\u3400-\u9fff\u3040-\u30ff])\s+|\s+(?=[\u3400-\u9fff\u3040-\u30ff])"
+)
+_MATH_PREFIX = re.compile(
+    r"^(?:答(?:案)?|结果|公式|因此|所以|可得|answer|formula)(?:为|是)?\s*[:：]?\s*",
+    re.I,
+)
+
+
+def _math_text(text):
+    """Normalize printed notation without evaluating or case-folding symbols."""
+    text = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁻]+", lambda m: "^" + m[0].translate(_SUPERSCRIPT), text)
+    text = re.sub(r"[₀₁₂₃₄₅₆₇₈₉]+", lambda m: "_" + m[0].translate(_SUBSCRIPT), text)
+    text = unicodedata.normalize("NFKC", text).translate(
+        str.maketrans("×·⋅÷−", "***/-")
+    )
+    text = re.sub(r"\\(?:left|right|[,;!]|[()[\]])", "", text)
+    text = text.replace(r"\times", "*").replace(r"\cdot", "*")
+    text = text.replace("≤", "<=").replace("≥", ">=").replace("≠", "!=")
+    text = re.sub(r"([_^])\{([A-Za-z]|\d+)\}", r"\1\2", text)
+    return re.sub(r"\\[dt]?frac\{([A-Za-z]|\d+)\}\{([A-Za-z]|\d+)\}", r"\1/\2", text)
+
+
+def math_key(text):
+    """Conservative visual equivalence, shared with the cloze grader."""
+    text = _math_text(text).strip().strip("$").strip()
+    if re.search(r"\d\s+\d", text):
+        return None
+    text = re.sub(r"\s+", "", text)
+    if not _MATH_CHARS.fullmatch(text):
+        return None
+    # Do not erase products between numerals (2*3 != 23), division,
+    # signs, powers, or the distinction between identifiers and exponents.
+    return re.sub(r"(?<=[A-Za-zΑ-ω0-9)])\*(?=[A-Za-zΑ-ω(])", "", text)
+
+
+def _formula_support(reference, clauses):
+    key = math_key(reference)
+    if key is None:
+        return None
+    expression = _math_text(reference).replace(" ", "").strip("$")
+    # Plain paths and identifiers still use the text/boundary matcher below.
+    if not re.search(r"[=^<>]", expression) and not re.match(
+        r"^[A-Za-zΑ-ω0-9]{1,3}[+*/-][A-Za-zΑ-ω0-9(]", expression
+    ):
+        if re.fullmatch("[a-z]{2,3}", key):
+            for _, original in clauses:
+                if "*" in _math_text(original) and math_key(original) == key:
+                    return True, original[:500]
+        return None
+    found = ""
+    for _, original in clauses:
+        text = _MATH_PREFIX.sub("", original.strip(" .。!！"))
+        if math_key(text) == key:
+            found = original[:500]
+        elif _NEGATE.search(text) and math_key(_NEGATE.sub("", text)) == key:
+            return False, original[:500]
+    return bool(found), found
 
 
 def exam_points(items):
@@ -102,7 +163,14 @@ def allocate(rows, total):
 
 def _support(reference, clauses):
     """A token inside another identifier or a negated duty is not evidence."""
-    key = unicodedata.normalize("NFKC", reference).strip(" .。!！").strip()
+    match = _formula_support(reference, clauses)
+    if match is not None:
+        return match
+    key = (
+        _CJK_GAP.sub("", unicodedata.normalize("NFKC", reference))
+        .strip(" .。!！")
+        .strip()
+    )
     if not key:
         return False, ""
     boundary = r"[a-zA-Z0-9_./-]"
@@ -114,6 +182,7 @@ def _support(reference, clauses):
     match = re.compile(pattern, 0 if key.startswith("/") else re.I)
     found = ""
     for text, original in clauses:
+        text = _CJK_GAP.sub("", text)
         for span in match.finditer(text):
             start = max(0, span.start() - 40)
             excerpt = original[start : start + 500]
@@ -165,16 +234,7 @@ def checkpoints(items, response, cite, en=False):
 
 
 def _clean(text):
-    text = unicodedata.normalize("NFKC", text).translate(str.maketrans("×·÷−", "**/-"))
-    return re.sub(
-        r"[\s$]",
-        "",
-        text.replace("≤", "<=")
-        .replace("≥", ">=")
-        .replace("≠", "!=")
-        .replace(r"\times", "*")
-        .replace(r"\cdot", "*"),
-    )
+    return re.sub(r"[\s$]", "", _math_text(text))
 
 
 def _terms(text):
@@ -236,17 +296,20 @@ def _claim(ref, clauses):
         pair = re.fullmatch(r"([a-zA-Z]+)([+*])([a-zA-Z]+)", rhs)
         if pair:
             valid.add(pair[3] + pair[2] + pair[1])
+        valid_keys = {math_key(r) for r in valid} - {None}
+        matched = False
         for s in clauses:
             for left, right in _EQUATION.findall(_clean(s)):
                 if left == lhs:
-                    if right not in valid or _NEGATE.search(s):
+                    if math_key(right) not in valid_keys or _NEGATE.search(s):
                         return (
                             "contradicted",
                             s,
                             "运算符或变量关系有误，回看「" + ref + "」",
                         )
                     candidate = s
-        if not any(lhs + "=" + r in _clean(candidate) for r in valid):
+                    matched = True
+        if not matched:
             return "missing", "", "补上等式「" + ref + "」并说明各量"
     elif rule not in _clean(candidate) and _coverage(ref, candidate) < 0.65:
         return "missing", "", "漏掉命题「" + ref + "」"

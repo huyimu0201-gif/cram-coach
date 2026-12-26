@@ -50,6 +50,9 @@ export interface SettingsConfig {
   auxiliary_provider: string;
   auxiliary_model: string;
   auxiliary_effort?: string;
+  cache_enabled?: boolean;
+  embedding_provider?: '' | 'local' | 'openai' | 'offline';
+  embedding_model?: string;
   base_url: string;
   local_url: string;
   timeout: number;
@@ -71,6 +74,10 @@ export interface ExamLockResponse {
 }
 
 export interface WeakChain {
+  memory_count?: number;
+  t0_red?: number;
+  review_red?: number;
+  fsrs_lapses?: number;
   concept_id: number;
   title: string;
   chapter: string;
@@ -266,6 +273,8 @@ export interface PaperSplitItem {
 }
 
 export interface PaperSplitResult {
+  recognized_pages?: number;
+  cached_scans?: number;
   papers?: number;
   questions?: number;
   new_questions?: number;
@@ -352,6 +361,12 @@ export interface DayPlan {
   learn: number;
   reinforce: number;
   sprint: number;
+  reserve?: number;
+  items?: (PriorityItem & {
+    phase: 'learn' | 'reinforce' | 'sprint';
+    continuation: boolean;
+    remaining_minutes: number;
+  })[];
 }
 
 export interface OutlineResponse {
@@ -393,7 +408,16 @@ export interface FolderInfo {
   files: number;
 }
 
+export interface ScanRecognition {
+  pending: number;
+  recognized: number;
+  cached: number;
+  failed: number;
+  questions: number;
+  code?: 'vision_unavailable';
+}
 export interface IngestStats {
+  scan_recognition?: ScanRecognition;
   new_t0_detected?: boolean;
   skipped_noise?: number;
   missing_adapter?: number;
@@ -592,6 +616,9 @@ export interface TutorTurn {
 }
 
 export interface TutorResponse {
+  can_reveal_step?: boolean;
+  tutor_mode?: 'gated' | 'speedrun';
+  speedrun_available?: boolean;
   evidence_hops?: EvidenceHop[];
   session: TutorSession;
   turns: TutorTurn[];
@@ -638,6 +665,9 @@ export interface SubmittedExamSummary {
 }
 
 export interface PracticeSrsMeta {
+  duration_ms?: number;
+  confidence?: number | null;
+  calibration_gap?: number | null;
   mastery_level: number;
   mistake_tag: string;
   note: string;
@@ -645,6 +675,11 @@ export interface PracticeSrsMeta {
 }
 
 export interface PracticeState {
+  assisted?: boolean;
+  tutor_mode?: 'gated' | 'speedrun';
+  speedrun_available?: boolean;
+  retest?: Pick<T0Recommendation, 'qid' | 'closed_book_passes' | 'retest_at' | 'retest_local' | 'timezone'>
+    & { last_pass_at?: string | null } | null;
   step: number;
   id: number | null;
   page_id: number | null;
@@ -686,6 +721,8 @@ export interface PracticeState {
 }
 
 export interface SrsCard {
+  post_exam?: boolean;
+  manual_evergreen?: boolean;
   evergreen?: boolean | 0 | 1;
   tier?: MaterialTier | null;
   desired_retention?: number;
@@ -1031,6 +1068,8 @@ export interface SnapshotRestoreResult {
 }
 
 export interface ModelJobResult {
+  cache_hit?: boolean;
+  scan_recognition?: ScanRecognition;
   evidence_hops?: EvidenceHop[];
   provider?: string;
   text?: string;
@@ -1104,11 +1143,14 @@ export interface T0Recommendation {
   consecutive_clean: number;
   last_pass_at: string | null;
   retest_at: string | null;
+  retest_local?: string | null;
+  timezone?: string;
   variant_qid: number | null;
   // Summary endpoints omit the problem text. Full progress can return null.
   variant?: { stem: string; options: string; change?: ProblemFirstVariant['change'] } | null;
 }
 export interface T0Mastery {
+  timezone?: string;
   course: string;
   total: number;
   mastered: number;
@@ -1120,6 +1162,9 @@ export interface T0Mastery {
   recommendations: T0Recommendation[];
 }
 export interface AttemptFlags {
+  confidence?: number;
+  duration_ms?: number;
+  timezone?: string;
   closed_book?: boolean;
   used_hint?: boolean;
   peeked_answer?: boolean;
@@ -1131,13 +1176,118 @@ export interface DrillFilters {
   only_mistakes?: boolean;
   min_stars?: 1 | 2 | 3;
 }
-export interface StudyMode { cram_24h_mode?: boolean }
+export interface StudyMode { cram_24h_mode?: boolean; timezone?: string }
 export type CourseStatus = 'active' | 'archived';
 export interface CourseStatusResult {
   ok: true;
   course: string;
   status: CourseStatus;
   term: string;
+}
+export interface CourseDeletion {
+  course: string;
+  undo_id: string;
+  expires_at: string;
+}
+export interface LocalSnapshot {
+  snapshot_id: string;
+  day: string;
+  created_at: string;
+  bytes: number;
+  kind: 'daily' | 'manual' | 'undo';
+}
+export interface BackupHealth {
+  healthy: boolean;
+  error_code: string | null;
+  last_attempt_at: string | null;
+  latest_daily: string | null;
+  retention_days: number;
+  snapshots: LocalSnapshot[];
+}
+export interface RetentionSummary {
+  cards: number;
+  reviewed: number;
+  unseen: number;
+  coverage: number;
+  current_retention: number | null;
+  projected_retention: number | null;
+  projected_exam_readiness: number | null;
+}
+export interface ExamReadiness extends RetentionSummary {
+  course: string;
+  timezone: string;
+  as_of: string;
+  exam_date: string | null;
+  projected_at: string | null;
+  state: 'no_exam' | 'post_exam' | 'today' | 'scheduled';
+  personalized: boolean;
+  by_tier: Partial<Record<MaterialTier | 'unclassified', RetentionSummary>>;
+  metrics: {
+    timed_reviews: number; mean_solve_ms: number | null;
+    calibrated_reviews: number; calibration_gap: number | null; mean_absolute_gap: number | null;
+  };
+}
+export interface SrsOptimization {
+  course: string;
+  status: 'insufficient_history' | 'optimized' | 'no_improvement';
+  applied: boolean;
+  sample_count: number;
+  minimum_samples: number;
+  validation_count: number;
+  truncated_history: boolean;
+  trained_time_ms?: number;
+  baseline_loss: number | null;
+  optimized_loss: number | null;
+  parameters: number[];
+}
+export interface PriorityItem {
+  question_id: number | null;
+  concept_id: number | null;
+  page_id: number;
+  card_id: number | null;
+  source: string;
+  tier: MaterialTier | null;
+  frequency: number;
+  exam_weight: number;
+  points: number;
+  forgetting_risk: number;
+  fsrs_retention: number | null;
+  recency_factor: number;
+  red_rate: number;
+  red_card: boolean;
+  priority: number;
+  protected: boolean;
+  minutes: number;
+  estimated_minutes: number;
+  first_step_only: boolean;
+  ready_at: string | null;
+}
+export interface PriorityQueue {
+  course: string;
+  date: string;
+  timezone: string;
+  days: number | null;
+  energy: 'normal' | 'minimum' | 'rescue';
+  total: number;
+  minutes: number;
+  planned_minutes: number;
+  queue: PriorityItem[];
+  postponed: (PriorityItem & {
+    reason: 'spacing' | 'capacity' | 'exam_first';
+    scheduled_for: string;
+    remaining_minutes: number;
+    continuation: boolean;
+    outside_exam_window: boolean;
+  })[];
+  postponed_count: number;
+  postponed_more: boolean;
+  protected_pending: number;
+  overloaded: boolean;
+  overload_minutes: number;
+  outside_exam_window_minutes: number;
+}
+export interface Panorama extends PriorityQueue, OutlineResponse {
+  packs: Record<'minimum' | 'rescue', Pick<PriorityQueue, 'minutes' | 'planned_minutes' | 'queue'>>;
 }
 export type EvergreenTarget = { concept_id: number; card_id?: never } | { card_id: number; concept_id?: never };
 export type EvergreenResult = EvergreenTarget & { ok: true; evergreen: boolean };
@@ -1174,10 +1324,11 @@ export interface NodeDigest {
 }
 export interface MobileSnapshot {
   course: string;
+  mode?: 'open' | 'closed';
   generated_at: string;
   t0_questions: DigestQuestion[];
   red_cards: DigestQuestion[];
-  clozes: Array<({ card_id: number; qid?: never } | { qid: number; card_id?: never }) & { front: string; back: string }>;
+  clozes: Array<({ card_id: number; qid?: never } | { qid: number; card_id?: never }) & { front: string; back: string; target?: string }>;
   nodes: NodeDigest[];
   cheatsheet: {
     print_layout: NonNullable<CheatsheetResponse['print_layout']>;
@@ -1191,19 +1342,18 @@ export interface MobileSnapshot {
   };
 }
 export type MobileEventInput = { course: string; occurred_at?: string } & AttemptFlags & (
-  | { kind: 'review'; card_id: number; mastery_level: 1 | 2 | 3 | 4 }
+  | { kind: 'review'; card_id: number; mastery_level: 1 | 2 | 3 | 4; recall_score?: number }
   | { kind: 't0_attempt'; qid: number; correct: boolean }
 );
 export type MobileEvent = MobileEventInput & { event_id: string };
 export interface SyncEventsResult { accepted: string[]; duplicates: string[] }
-export type DrillOptions = DrillFilters & StudyMode;
+export type DrillOptions = DrillFilters & StudyMode & { question_id?: number };
 export interface ReviewInput extends AttemptFlags {
+  recall_score?: number;
   card_id: number;
   mastery_level: MasteryLevel;
   mistake_tag?: MistakeTag | '';
   note?: string;
-  timezone?: string;
-  duration_ms?: number;
   day_start?: number;
 }
 export interface HomeSummary extends OverviewResponse {

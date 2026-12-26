@@ -174,8 +174,12 @@ def test_tutor_lens_does_not_advance_or_reveal(data, action, monkeypatch):
     rejected = service.model(data, "tutor_followup", "Orbit", **args)
     assert rejected["provider"] == "offline" and "答案是 12" not in str(rejected)
     monkeypatch.undo()
+    if action == "lesson_start":
+        service.handle(data, "tutor_reply", "Orbit", session_id=sid, message="用乘法")
+        service.handle(data, "tutor_reply", "Orbit", session_id=sid, message="3 × 4")
     assert (
-        service.handle(data, "tutor_reply", "Orbit", session_id=sid, message="看排数")[
+        service.handle(data, "tutor_reply", "Orbit", session_id=sid,
+                       message="12" if action == "lesson_start" else "看排数")[
             "session"
         ]["current_step"]
         == 2
@@ -306,7 +310,7 @@ def test_grounding_and_privacy(data, monkeypatch):
         "wrong-page",
     ):
 
-        def leak(d, task, material, event, **kw):
+        def leak(d, task, material, event, unsafe=unsafe, **kw):
             assert "OTHER_COURSE" not in str(material) and "编程示例私密L3" in str(
                 material
             )
@@ -444,7 +448,7 @@ def test_concurrent_daily_request_cannot_publish_duplicate(data, monkeypatch):
 def test_bad_model_output_replaced_before_streaming(data, monkeypatch):
     for invalid in ("格式不对", "答案是 12。你同意吗？", "哪一步？哪个条件？"):
 
-        def respond(*args, **kwargs):
+        def respond(*args, invalid=invalid, **kwargs):
             return dict(
                 provider="local",
                 text=json.dumps(dict(sections=[invalid], page_ids=[1])),

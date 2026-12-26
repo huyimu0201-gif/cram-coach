@@ -191,7 +191,7 @@ def test_http_anki_sse_and_graph(tmp_path, orbit):
             with urlopen(url, timeout=5) as response:
                 assert (
                     response.read().startswith(b"PK")
-                    and ".apkg" in response.headers["Content-Disposition"]
+                    and 'filename="naiwa-coach.apkg"' in response.headers["Content-Disposition"]
                 )
             job = post(
                 action="start", course="Orbit", task="tutor_start", id=1, offline=True

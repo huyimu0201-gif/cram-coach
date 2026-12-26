@@ -110,7 +110,8 @@ describe('Jobs named SSE', () => {
     await startModelJob('explain', {}, {}, { signal: controller.signal });
     await expect(startModelJob('explain', {}, {}, { signal: controller.signal })).rejects.toThrow();
     expect(calls).toEqual([
-      { action: 'start', task: 'explain' }, { action: 'cancel', job: 'pending' },
+      { action: 'start', task: 'explain', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+      { action: 'cancel', job: 'pending' },
     ]);
   });
 
@@ -155,8 +156,8 @@ describe('2.5A transport and study slots', () => {
     await studyApi.next('A', ui.drillOptions());
     await ui.attempt('A', { qid: 2, peeked_answer: true });
     expect(calls).toEqual([
-      { action: 'next', course: 'A', only_mistakes: true, min_stars: 2, cram_24h_mode: true },
-      { action: 't0_attempt', course: 'A', qid: 2, peeked_answer: true, cram_24h_mode: true },
+      { action: 'next', course: 'A', only_mistakes: true, min_stars: 2, cram_24h_mode: true, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone },
+      { action: 't0_attempt', course: 'A', qid: 2, peeked_answer: true, cram_24h_mode: true, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone },
     ]);
     expect(ui.redCards.get()).toEqual([{ qid: 2, red_card: 1 }]);
     ui.setCram24h(false);

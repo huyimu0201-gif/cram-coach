@@ -4,6 +4,8 @@ import { createStore, useStore, useWorkspace } from '@/lib/workspaceStore';
 import { optimisticUpdate } from '@/lib/queryCache';
 import { computeWeightedChecklist, prepareRetest, scoreChecklist, splitScoringPoints } from '@/lib/antiFakeMastery';
 import { buildClozeDeck } from '@/lib/clozeEngine';
+import { ConfidencePicker, useRecallClock } from '@/components/RecallControls';
+import { ClozeRecall } from '@/components/ClozeRecall';
 import { EMPTY_ASSETS } from '@/lib/assets';
 import { DraftSlot, useDraft } from '@/components/ui/DraftSlot';
 import { VaulDrawerShell } from '@/components/ui/VaulDrawerShell';
@@ -83,7 +85,6 @@ export function PracticeView({
   const drillFilters = useStore(study.filters);
   const [subTab, setSubTab] = useState<'drill' | 'fsrs' | 'cloze'>(initialSubTab);
   const [checkedPoints, setCheckedPoints] = useState<number[]>([]);
-  const [clozeRevealed, setClozeRevealed] = useState<Record<string, boolean>>({});
   const [clozeIdx, setClozeIdx] = useState(0);
   const [evergreenBusy, setEvergreenBusy] = useState(false);
 
@@ -103,9 +104,18 @@ export function PracticeView({
   const [gradeNoteDraft, setGradeNote] = useDraft('');
   const [gradePhoto, setGradePhoto] = useState<MediaItem | null>(null);
   const [uploadingPhoto, setUploadingPhoto] = useState(false);
-  const [questionStartMs, setQuestionStartMs] = useState(() => Date.now());
-  const [sourceOpen, setSourceOpen] = useState(true);
+  const [confidence, setConfidence] = useState<number | null>(null);
+  const [usedSource, setUsedSource] = useState(false);
+  const [sourceOpen, setSourceOpen] = useState(false);
   const [mobileSourceOpen, setMobileSourceOpen] = useState(false);
+  const step = state?.step ?? 0;
+  const solving = step >= 1 && step <= 4;
+  const drillClock = useRecallClock(subTab === 'drill' && solving && !busyPractice && !loadingPractice);
+  const openSource = () => {
+    if (solving) setUsedSource(true);
+    if (window.innerWidth < 1024) setMobileSourceOpen(true);
+    else setSourceOpen(true);
+  };
 
   // FSRS & Mistake Radar state
   const cardStore = useMemo(() => createStore<SrsCard[]>([]), [course]);
@@ -122,22 +132,34 @@ export function PracticeView({
   const [flipped, setFlipped] = useState(false);
   const [reviewTag, setReviewTag] = useState<MistakeTag | ''>('');
   const [reviewNoteDraft, setReviewNote] = useDraft('');
-  const [cardShownAt, setCardShownAt] = useState(() => Date.now());
+  const [reviewConfidence, setReviewConfidence] = useState<number | null>(null);
+  const cardClock = useRecallClock(subTab === 'fsrs' && !!cards.length && !flipped && !loadingFsrs);
   const [lastReviewedInfo, setLastReviewedInfo] = useState<{ due_at: string; reps: number } | null>(null);
   const [submittingReview, setSubmittingReview] = useState(false);
   const [lightbox, setLightbox] = useState<{ src: string; alt: string; meta?: string } | null>(null);
 
-  // Resolve once on entry. Changes in due time must not reorder a live answer.
+  // Use the current question's server projection. No second request or
+  // dependence on the first page of recommendations, even for large courses.
   const [retest, setRetest] = useState(() => prepareRetest(''));
-  const enterQuestion = useCallback(async (res: PracticeState) => {
-    const version = courseVersion.current;
-    const mastery = res.options && res.id != null
-      ? await study.refreshMastery(course).catch(() => null)
-      : null;
-    if (version !== courseVersion.current) return;
-    setRetest(prepareRetest(res.options || '', mastery?.recommendations?.find(r => r.qid === res.id)));
+  const currentQuestion = useRef<{ course: string; id: number | null; options: string } | null>(null);
+  const enterQuestion = useCallback((res: PracticeState, resume = false) => {
+    const previous = currentQuestion.current;
+    if (resume && previous?.course === course && previous.id === res.id && previous.options === res.options) {
+      // A status refresh (e.g. after changing language) is still the same
+      // attempt. Keep its option order, source-use flag and solving clock.
+      setState(res);
+      return;
+    }
+    currentQuestion.current = { course, id: res.id, options: res.options };
+    setRetest(prepareRetest(res.options || '', res.retest?.qid === res.id ? res.retest : null));
+    setConfidence(null);
+    setUsedSource(false);
+    setSourceOpen(false);
+    setMobileSourceOpen(false);
+    setGradePhoto(null);
+    drillClock.reset();
     setState(res);
-  }, [course, study]);
+  }, [drillClock, course]);
 
   const loadPracticeStatus = useCallback(async () => {
     const version = courseVersion.current;
@@ -145,8 +167,7 @@ export function PracticeView({
     try {
       const res = await apiPost<PracticeState>('status', { course, lang });
       if (courseVersion.current !== version) return;
-      await enterQuestion(res);
-      setQuestionStartMs(Date.now());
+      enterQuestion(res, true);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
@@ -161,7 +182,8 @@ export function PracticeView({
       if (!current()) return;
       if (cardStore.get()[0]?.id !== list[0]?.id) {
         setFlipped(false);
-        setCardShownAt(Date.now());
+        cardClock.reset();
+        setReviewConfidence(null);
         setReviewTag('');
         setReviewNote('');
       }
@@ -184,7 +206,7 @@ export function PracticeView({
     } finally {
       if (current()) setLoadingFsrs(false);
     }
-  }, [course, cardStore, onDueCountChange, setReviewNote, study]);
+  }, [course, cardStore, onDueCountChange, setReviewNote, study, cardClock]);
 
   useEffect(() => {
     loadPracticeStatus();
@@ -208,7 +230,7 @@ export function PracticeView({
       const res = await apiPost<PracticeState>(action, { course, lang, ...filters, ...params });
       if (version !== courseVersion.current) return;
       if ((action === 'next' && res.step === 1) || action === 'variant' || state?.id !== res.id || state?.options !== res.options) {
-        await enterQuestion(res);
+        enterQuestion(res);
       } else {
         setState(res);
       }
@@ -218,7 +240,6 @@ export function PracticeView({
         setSelectedMastery(null);
         setSelectedTag('');
         setGradeNote('');
-        setQuestionStartMs(Date.now());
       }
       if (action === 'grade' && typeof res.score === 'number') {
         playSound(res.score >= 60 ? 'checkPass' : 'checkMiss');
@@ -241,8 +262,10 @@ export function PracticeView({
     const payload: Record<string, unknown> = {
       answer: retest.toOriginal(answerTextDraft.get().trim()),
       timezone: getLocalTimezone(),
-      duration_ms: Math.max(0, Date.now() - questionStartMs),
+      duration_ms: drillClock.milliseconds(),
+      used_hint: usedSource,
     };
+    if (confidence !== null) payload.confidence = confidence;
     if (selectedMastery !== null) payload.mastery_level = selectedMastery;
     if (selectedTag) payload.mistake_tag = selectedTag;
     if (gradeNoteDraft.get().trim()) payload.note = gradeNoteDraft.get().trim();
@@ -303,8 +326,9 @@ export function PracticeView({
         card_id: currentCard.id,
         mastery_level: level,
         timezone: getLocalTimezone(),
-        duration_ms: Math.max(0, Date.now() - cardShownAt),
+        duration_ms: cardClock.milliseconds(),
       };
+      if (reviewConfidence !== null) payload.confidence = reviewConfidence;
       if (reviewTag) payload.mistake_tag = reviewTag;
       if (reviewNoteDraft.get().trim()) payload.note = reviewNoteDraft.get().trim();
 
@@ -313,7 +337,8 @@ export function PracticeView({
         () => apiPost<{ card: SrsCard }>('review', payload),
       );
       if (version !== queueVersion.current) return;
-      setCardShownAt(Date.now());
+      cardClock.reset();
+      setReviewConfidence(null);
       setLastReviewedInfo({ due_at: res.card.due_at, reps: res.card.reps });
       playSound(level >= 3 ? 'checkPass' : 'checkMiss');
       toast.success(
@@ -422,7 +447,6 @@ export function PracticeView({
     [lang, onJumpToConcept, onRunLens],
   );
 
-  const step = state?.step ?? 0;
   const clozeDeck = useMemo(() => buildClozeDeck(cards, '', 40), [cards]);
   const currentCloze = clozeDeck[clozeIdx % Math.max(1, clozeDeck.length)] ?? null;
   const scoringPoints = useMemo(
@@ -518,7 +542,7 @@ export function PracticeView({
         {subTab === 'drill' && state?.page_id ? (
           <button
             type="button"
-            onClick={() => setMobileSourceOpen(true)}
+            onClick={openSource}
             className="lg:hidden inline-flex items-center gap-1.5 rounded-xl border border-[var(--line)] bg-[var(--card)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] cursor-pointer"
           >
             <FileText className="size-3.5 text-[var(--accent)]" />
@@ -556,7 +580,7 @@ export function PracticeView({
                 {!sourceOpen ? (
                   <button
                     type="button"
-                    onClick={() => setSourceOpen(true)}
+                    onClick={openSource}
                     className="hidden lg:inline-flex size-7 items-center justify-center rounded-lg border border-[var(--line)] text-[var(--mute)] hover:text-[var(--accent)] mr-1 cursor-pointer"
                     title={lang === 'zh' ? '显示原页预览' : 'Show source pane'}
                   >
@@ -628,15 +652,27 @@ export function PracticeView({
                       {state.cite ? (
                         <button
                           type="button"
-                          onClick={() => {
-                            setSourceOpen(true);
-                            if (window.innerWidth < 1024) setMobileSourceOpen(true);
-                          }}
+                          onClick={openSource}
                           className="inline-flex items-center gap-1 rounded-full bg-[var(--tint)] px-2.5 py-0.5 font-medium text-[var(--accent)] cursor-pointer"
                         >
                           <FileText className="size-3" />
                           <span>{state.cite}</span>
                         </button>
+                      ) : null}
+                      {state.speedrun_available && solving ? (
+                        <button
+                          type="button"
+                          data-testid="practice-reveal-btn"
+                          disabled={busyPractice}
+                          onClick={() => callPractice('practice_reveal', { id: state.id, duration_ms: drillClock.milliseconds() })}
+                          className="inline-flex items-center gap-1 rounded-full bg-[var(--warn-tint)] px-2.5 py-1 font-medium text-[var(--warn)] cursor-pointer disabled:opacity-50"
+                        >
+                          <Zap className="size-3.5" />
+                          {lang === 'zh' ? '速通看解答（记为看过）' : 'Reveal solution (assisted)'}
+                        </button>
+                      ) : null}
+                      {usedSource && solving ? (
+                        <span>{lang === 'zh' ? '已参阅原页，本次不计闭卷通过' : 'Source consulted · assisted attempt'}</span>
                       ) : null}
                     </div>
 
@@ -687,7 +723,7 @@ export function PracticeView({
                   {step === 3 ? (
                     <div className="space-y-2.5 rounded-2xl border border-[var(--accent)]/40 bg-[var(--tint)]/35 p-4">
                       <div className="text-xs font-semibold text-[var(--accent)]">
-                        {lang === 'zh' ? '第 3 步 · 写下第一眼文字预判（不用写公式）' : 'Step 3 · Write your first intuition'}
+                        {lang === 'zh' ? '第 3 步 · 先写初始公式或关键设定' : 'Step 3 · Start with a formula or key assumption'}
                       </div>
                       <DraftSlot store={intuitionTextDraft}>{(intuitionText) => (
                         <div className="flex flex-col sm:flex-row gap-2">
@@ -749,6 +785,8 @@ export function PracticeView({
                           />
                         )}</DraftSlot>
                       </div>
+
+                      <ConfidencePicker lang={lang} value={confidence} onChange={setConfidence} />
 
                       <div>
                         <div className="mb-1.5 text-xs font-medium text-[var(--mute)]">
@@ -1035,7 +1073,7 @@ export function PracticeView({
                       ) : null}
 
                       <div className="flex flex-wrap items-center gap-2 border-t border-[var(--line)]/60 pt-3">
-                        <button
+                        {state.tutor_mode !== 'speedrun' ? <button
                           type="button"
                           onClick={() => callPractice('confidence', { uncertain: !state.uncertain })}
                           className={cn(
@@ -1048,7 +1086,7 @@ export function PracticeView({
                           {state.uncertain
                             ? lang === 'zh' ? '已标记：不确定/蒙对' : 'Marked Uncertain'
                             : lang === 'zh' ? '标记为蒙对/不确定' : 'Mark Uncertain'}
-                        </button>
+                        </button> : null}
 
                         <select
                           aria-label={lang === 'zh' ? '更改错因标签' : 'Update mistake tag'}
@@ -1130,22 +1168,6 @@ export function PracticeView({
               ) : null}
             </div>
             <div className="flex items-center gap-2">
-              {currentCloze ? (
-                <button
-                  type="button"
-                  onClick={() => {
-                    const patch: Record<string, boolean> = {};
-                    currentCloze.answers.forEach((_, idx) => {
-                      patch[`${currentCloze.cardId}:${idx}`] = true;
-                    });
-                    setClozeRevealed((prev) => ({ ...prev, ...patch }));
-                    playSound('flip');
-                  }}
-                  className="rounded-xl border border-[var(--line)] bg-[var(--paper)] px-3 py-1.5 text-xs font-medium text-[var(--ink)] hover:border-[var(--accent)] cursor-pointer"
-                >
-                  {lang === 'zh' ? '一键全揭晓' : 'Reveal All'}
-                </button>
-              ) : null}
               <button
                 type="button"
                 disabled={generatingCards}
@@ -1171,82 +1193,28 @@ export function PracticeView({
               </div>
             </div>
           ) : (
-            <div className="rounded-2xl border border-[var(--line)] bg-[var(--paper)]/75 p-5 space-y-4">
-              <div className="cc-reading-column text-sm font-semibold text-[var(--ink)] leading-relaxed">
-                <StreamMarkdown content={currentCloze.prompt} lang={lang} />
-              </div>
-
-              <div className="rounded-xl border border-[var(--line)] bg-[var(--card)] p-4 text-sm leading-loose cc-reading-column">
-                {currentCloze.fragments.map((frag, fi) => {
-                  if (frag.kind === 'text') return <span key={fi}>{frag.text}</span>;
-                  const key = `${currentCloze.cardId}:${frag.index}`;
-                  const revealed = Boolean(clozeRevealed[key]);
-                  const answer = currentCloze.answers[frag.index] ?? '';
-                  return (
-                    <button
-                      key={fi}
-                      type="button"
-                      data-testid={`cloze-blank-${frag.index}`}
-                      data-revealed={revealed ? 'true' : 'false'}
-                      onClick={() => {
-                        setClozeRevealed((prev) => ({ ...prev, [key]: !prev[key] }));
-                        playSound('flip');
-                      }}
-                      className="cc-cloze-capsule"
-                    >
-                      {revealed ? answer : lang === 'zh' ? `点开采分点 ${frag.index + 1}` : `Reveal ${frag.index + 1}`}
-                    </button>
-                  );
-                })}
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--line)]/60">
-                <button
-                  type="button"
-                  onClick={() => setClozeIdx((i) => i + 1)}
-                  className="rounded-xl border border-[var(--line)] px-3.5 py-2 text-xs font-medium text-[var(--mute)] hover:text-[var(--ink)] cursor-pointer"
-                >
-                  {lang === 'zh' ? '跳过下一张 →' : 'Skip →'}
-                </button>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {(
-                    [
-                      [1, '再来', 'Again', 'cc-badge-danger'],
-                      [3, '不确定', 'Hard', 'cc-badge-warn'],
-                      [4, '秒记住', 'Good', 'cc-badge-good'],
-                    ] as const
-                  ).map(([level, zh, en, cls]) => (
-                    <button
-                      key={level}
-                      type="button"
-                      disabled={submittingReview}
-                      onClick={async () => {
-                        setSubmittingReview(true);
-                        try {
-                          await apiPost('review', {
-                            course,
-                            card_id: currentCloze.cardId,
-                            mastery_level: level,
-                            closed_book: true,
-                            timezone: getLocalTimezone(),
-                          });
-                          playSound(level >= 4 ? 'checkPass' : 'checkMiss');
-                          setClozeIdx((i) => i + 1);
-                          await loadFsrsAndRadar();
-                        } catch (err) {
-                          toast.error(err instanceof Error ? err.message : String(err));
-                        } finally {
-                          setSubmittingReview(false);
-                        }
-                      }}
-                      className={cn('rounded-xl px-3.5 py-2 text-xs font-semibold cursor-pointer disabled:opacity-50', cls)}
-                    >
-                      {lang === 'zh' ? zh : en}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
+            <ClozeRecall
+              key={course + '/' + currentCloze.cardId + '/' + clozeIdx}
+              item={currentCloze}
+              lang={lang}
+              busy={submittingReview}
+              onSkip={() => setClozeIdx(i => i + 1)}
+              onReview={async input => {
+                if (submittingReview) return;
+                const version = courseVersion.current;
+                setSubmittingReview(true);
+                try {
+                  await apiPost('review', { course, ...input });
+                  if (version !== courseVersion.current) return;
+                  playSound(input.mastery_level >= 4 ? 'checkPass' : 'checkMiss');
+                  await loadFsrsAndRadar();
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setSubmittingReview(false);
+                }
+              }}
+            />
           )}
         </section>
       ) : (
@@ -1412,7 +1380,8 @@ export function PracticeView({
                 </div>
 
                 {!flipped ? (
-                  <div className="pt-2">
+                  <div className="space-y-3 pt-2">
+                    <ConfidencePicker lang={lang} value={reviewConfidence} onChange={setReviewConfidence} />
                     <button
                       type="button"
                       data-testid="fsrs-flip-btn"

@@ -121,9 +121,12 @@ def test_graph(orbit, monkeypatch):
     assert orbit("concept", id=orbit.cid, archived=True)["note"] == "Keep this"
     view = orbit("panorama")
     assert view["emergency"] and len(view["plan"]) == 3
-    assert [
-        sum(d[k] for d in view["plan"]) for k in ("learn", "reinforce", "sprint")
-    ] == [180, 108, 72]
+    for day in view["plan"]:
+        spent = sum(day[k] for k in ("learn", "reinforce", "sprint"))
+        assert spent == sum(task["minutes"] for task in day["items"])
+        assert spent + day["reserve"] == 120
+    assert view["plan"][0]["learn"] > 0
+    assert view["plan"][-1]["reserve"] == 120
     assert [n["title"] for n in view["concepts"] if n["origin"] == "model"] == [
         "base",
         "core",
@@ -168,3 +171,18 @@ def test_cards_chat_and_drill(orbit, monkeypatch):
     assert "data" in model(orbit.data, "generate", "Harbor", id=harbor["id"])
     state = handle(orbit.data, "practice", "Harbor", id=harbor["id"])
     assert state["step"] == 1 and state["label"] == "⚠️ AI-generated"
+
+
+def test_generate_replay_is_idempotent_without_replacing_originals(orbit, monkeypatch):
+    pid = orbit("concept", id=orbit.cid)["pages"][0]["id"]
+    q = dict(stem="3 × 4 = ?", answer="12", analysis="Three groups", page_id=pid)
+    fake(monkeypatch, dict(questions=[q]))
+    for _ in range(2):
+        assert "data" in model(orbit.data, "generate", "Orbit", id=orbit.cid)
+    with closing(connect(orbit.data)) as db:
+        rows = db.execute(
+            "SELECT label,analysis FROM questions WHERE course=? AND page_id=? AND stem=? ORDER BY id",
+            ("Orbit", pid, q["stem"]),
+        ).fetchall()
+    assert [row["label"] for row in rows] == ["", "⚠️ AI-generated"]
+    assert rows[0]["analysis"] != rows[1]["analysis"] == q["analysis"]

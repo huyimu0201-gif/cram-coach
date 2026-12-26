@@ -1,0 +1,31 @@
+# Optional equivalent phrases, one group per line, separated by tabs.
+http	hypertext transfer protocol	超文本传输协议
+dns	domain name system	域名系统	域名解析
+tcp	transmission control protocol	传输控制协议
+udp	user datagram protocol	用户数据报协议
+ip	internet protocol	网际协议
+tls	transport layer security	传输层安全
+cpu	central processing unit	中央处理器
+ram	random access memory	随机存取存储器
+os	operating system	操作系统
+dbms	database management system	数据库管理系统
+sql	structured query language	结构化查询语言
+acl	access control list	访问控制列表
+rbac	role-based access control	基于角色的访问控制
+coc	chain of custody	保管链	证据流转
+git status	工作区状态
+git log	提交历史
+grep	文本匹配
+tail	日志末尾
+pwd	当前工作目录
+动量守恒	conservation of momentum
+能量守恒	conservation of energy
+角速度	angular velocity
+质心	center of mass	centre of mass
+热力学第一定律	first law of thermodynamics
+线性代数	linear algebra
+微积分	calculus
+标准差	standard deviation
+贝叶斯定理	bayes theorem	bayes' theorem
+边际成本	marginal cost
+机会成本	opportunity cost

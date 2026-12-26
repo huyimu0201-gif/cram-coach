@@ -1,8 +1,9 @@
 """Problem-first lesson plans, committed by the tutor alongside their public turns."""
 
+import json
 import re
 
-from . import cards, engine, retrieval, rubric, teaching_blocks
+from . import cards, engine, priority, retrieval, rubric, stepwise, teaching_blocks
 
 V5_SCHEMA = """
 CREATE TABLE practice_details(
@@ -20,21 +21,19 @@ GUIDE = """请把学生的第一眼判断与原题对照，按原式、代入、
 OPS_GUIDE = GUIDE.replace("原式、代入、核验", "核心流程、片段中的可见特征、防护依据")
 
 
-def representative(db, node, selected=None):
+def representative(db, node, selected=None, *, timezone=None):
     """Resolve within the selected concept; lexical recall cannot pull in another course."""
+    work = priority.ranked(db, node["course"], cid=node["id"], timezone=timezone)
     rows = db.execute(
         """SELECT q.*,p.filename,p.num,p.anchor,p.title,pi.number,pi.points
-        FROM active_questions q JOIN active_pages p ON p.id=q.page_id
-        LEFT JOIN file_tiers t ON t.file_id=p.file_id AND t.course=p.course
-        JOIN concept_pages cp ON cp.page_id=q.page_id
+        FROM json_each(?) j JOIN active_questions q ON q.id=j.value
+        JOIN active_pages p ON p.id=q.page_id
         LEFT JOIN paper_items pi ON pi.question_id=q.id
-        WHERE cp.concept_id=? AND q.course=? AND (q.concept_id IS NULL OR q.concept_id=?)
-          AND q.parent IS NULL AND length(trim(q.stem))>0
+        WHERE q.course=? AND length(trim(q.stem))>0
           AND NOT(q.label=? AND (q.stem LIKE '%请复述本页的核心要点'
              OR q.stem LIKE '%Recall the core statement'))
-        ORDER BY coalesce(t.tier='T0',0) DESC,(pi.number IS NOT NULL) DESC,(q.label='') DESC,
-                 (length(trim(q.answer))>0) DESC,q.frequency DESC,q.id""",
-        (node["id"], node["course"], node["id"], engine.GENERATED),
+        ORDER BY j.key""",
+        (json.dumps([t.question_id for t in work]), node["course"], engine.GENERATED),
     )
     first = None
     for row in rows:
@@ -494,6 +493,13 @@ def derive(db, lesson, message, ask, route, add):
     )
 
 
+def _visible_keywords(lesson):
+    q = lesson["question"]
+    if "variant" not in lesson and engine.arithmetic(q["stem"]):
+        return engine.keywords(q, guided=True)
+    return lesson["keywords"]
+
+
 def transition(db, session, lesson, action, args, add, ask, route):
     """The example, prediction, reveal and variant share a single resumable session."""
     pid = lesson["question_page"]
@@ -507,30 +513,28 @@ def transition(db, session, lesson, action, args, add, ask, route):
         )
         add(
             "teach",
-            "关键词\n" + "\n".join(lesson["keywords"]),
+            "关键词\n" + "\n".join(_visible_keywords(lesson)),
             phase="keywords",
             page_id=pid,
         )
-        add(
-            "check_prompt",
-            "先看题目中的证据。你会从哪一环开始核对，为什么？"
-            if lesson.get("ops")
-            else "先不计算。第一眼你会用哪个条件，为什么？",
-            phase="intuition",
-            page_id=pid,
-        )
-        return
-    if session["current_step"] == 1 and action == "tutor_reply":
-        message = engine.required(args.get("message"))
-        if not re.search(r"[^\W\d_]", message):
-            raise ValueError("Explain the intuition in words")
-        add("student_reply", message, phase="intuition")
-        session["current_step"] = 2
+        if args.get("tutor_mode") != "speedrun":
+            add("check_prompt", stepwise.prompt(lesson), phase="intuition", page_id=pid)
+            return
+    if session["current_step"] == 1:
+        if args.get("tutor_mode") == "speedrun":
+            lesson.update(
+                tutor_mode="speedrun", assisted=True, _peek=not lesson.get("attempted")
+            )
+        elif not stepwise.advance(lesson, session, action, args, add):
+            return
+        session.update(current_step=2, hint_tier=0)
+        message = "\n".join(lesson.pop("initial_steps", [])) or "本步未作答"
         derive(db, lesson, message, ask, route, add)
         return
     if session["current_step"] != 2:
         raise ValueError("Predict first")
     if action == "tutor_hint" and session["hint_tier"] < 2:
+        lesson["variant_assisted"] = True
         session["hint_tier"] += 1
         hint = (
             "圈出唯一改变的条件，其他已知量保持不变。"
@@ -558,7 +562,12 @@ def transition(db, session, lesson, action, args, add, ask, route):
     marked["passed"] = action == "tutor_reply" and rubric.passed(marked)
     if action == "tutor_reply":
         add("student_reply", message, phase="variant", media_id=args.get("media_id"))
-    lesson["grading"] = marked | dict(response=message, media_id=args.get("media_id"))
+    lesson["grading"] = marked | dict(
+        response=message,
+        media_id=args.get("media_id"),
+        used_hint=bool(lesson.get("variant_assisted")),
+        peeked_answer=action == "tutor_reveal",
+    )
     session.update(current_step=5, hint_tier=0, status="completed")
     feedback = [
         f"{r['mark']} 第 {r['number']} 行 · {r['reason']}" for r in marked["lines"]
@@ -597,7 +606,8 @@ def commit(db, session, lesson, args):
     ).fetchone()
     if not current or any(current[k] != q[k] for k in current.keys()):
         raise ValueError("Refresh stale question")
-    if not lesson.get("grading"):
+    stepwise.commit(db, session, lesson, args)
+    if not lesson.get("grading") or "attempt_id" in lesson["grading"]:
         return
     marked = lesson["grading"]
     qid = engine.insert_variant(db, q, lesson["variant"])
@@ -605,11 +615,29 @@ def commit(db, session, lesson, args):
     uncertain = args.get("uncertain", args.get("mastery_level") in (2, 3))
     if type(uncertain) is not bool:
         raise ValueError("Invalid confidence")
+    closed = (
+        db.execute("SELECT mode FROM courses WHERE name=?", (q["course"],)).fetchone()[
+            0
+        ]
+        == "closed"
+    )
+    options = dict(
+        args,
+        closed_book=args.get("closed_book", closed),
+        used_hint=marked["used_hint"] or args.get("used_hint", False),
+        peeked_answer=marked["peeked_answer"] or args.get("peeked_answer", False),
+    )
     aid = engine.save_attempt(
-        db, item, marked["response"], marked, marked["media_id"], uncertain
+        db,
+        item,
+        marked["response"],
+        marked,
+        marked["media_id"],
+        uncertain,
+        flags=options,
     )
     owner = engine.sync_mastery(db, item, session["concept_id"], [])
-    engine.record_attempt(db, item, owner, args)
+    engine.record_attempt(db, item, owner, options)
     marked.update(attempt_id=aid, question_id=qid, answer=item["answer"])
     if not marked["passed"]:
         return
@@ -630,7 +658,7 @@ def public(lesson):
         if "grading" in lesson
         else "variant"
         if "variant" in lesson
-        else "intuition"
+        else lesson.get("gate", "intuition")
     )
     out = dict(
         flow="problem_first",
@@ -644,7 +672,7 @@ def public(lesson):
             points=q["points"],
             stem=q["stem"],
             options=q["options"],
-            keywords=lesson["keywords"],
+            keywords=_visible_keywords(lesson),
             cite=engine.citation(q),
         ),
     )

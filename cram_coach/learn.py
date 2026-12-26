@@ -3,13 +3,23 @@
 import json
 from datetime import date
 from contextlib import closing
-from . import mastery, drill_filters, media, memory, outline, providers, retrieval
+from . import (
+    mastery,
+    drill_filters,
+    media,
+    memory,
+    priority,
+    providers,
+    retrieval,
+    sprint,
+)
 from .db import connect
 from .engine import study, required, GENERATED
 
 ACTIONS = {
     "outline",
     "panorama",
+    "priority_queue",
     "concept",
     "assess",
     "mastery",
@@ -30,21 +40,20 @@ def topic(db, course, cid, active=True):
     return {**row, "prereqs": json.loads(row["prereqs"])}
 
 
-def questions(db, course, cid, only_mistakes=False, cram=False):
-    where, params = drill_filters.questions(course, only_mistakes, None)
-    if mastery.outstanding(db, course, cram):
-        where += " AND ft.tier IS NOT 'T2'"
+def questions(
+    db, course, cid, only_mistakes=False, cram=False, *, timezone=None, question_id=None
+):
+    rows = priority.ranked(
+        db, course, cid=cid, mistakes=only_mistakes, cram=cram, timezone=timezone
+    )
+    if question_id is not None:
+        rows = [priority.target(rows, question_id)]
     return [
         dict(r)
         for r in db.execute(
-            f"""
-        SELECT q.id,q.stem,q.label FROM active_questions q JOIN pages p ON p.id=q.page_id {mastery.JOIN} JOIN concept_pages m ON m.page_id=q.page_id
-        LEFT JOIN attempts a ON a.id=(SELECT max(id) FROM attempts WHERE course=q.course AND qid=q.id)
-        WHERE m.concept_id=? AND q.course=? AND q.parent IS NULL AND (q.concept_id IS NULL OR q.concept_id=?)
-        {where}
-        ORDER BY {mastery.priority(cram)}, (q.label='') DESC,(a.id IS NULL) DESC, (a.uncertain OR a.score<100) DESC,
-          a.id,q.frequency DESC,q.id LIMIT 3""",
-            (cid, course, cid, *params),
+            """SELECT q.id,q.stem,q.label FROM json_each(?) j JOIN active_questions q
+               ON q.id=j.value AND q.course=? ORDER BY j.key""",
+            (json.dumps([r.question_id for r in rows[:3]]), course),
         )
     ]
 
@@ -99,9 +108,8 @@ def detail(db, data, node, selected=None):
 
 
 def dispatch(db, data, course, action, args):
-    if action in ("outline", "panorama"):
-        outline.index(db, course)
-        return outline.overview(db, course, action == "panorama", args.get("offset", 0))
+    if action == "priority_queue":
+        return priority.build(db, course, args)
     if action == "archive":
         return dict(
             concepts=[
@@ -129,18 +137,17 @@ def dispatch(db, data, course, action, args):
             db.execute("UPDATE concepts SET mastery_level=NULL WHERE id=?", (cid,))
         return topic(db, course, cid)
     if action == "practice":
-        if db.execute(
-            """SELECT 1 FROM tutor_sessions WHERE course=? AND concept_id=?
-               AND mode='interactive' AND (SELECT coach_mode FROM courses WHERE name=tutor_sessions.course)='strict'
-               GROUP BY concept_id HAVING sum(status='completed')=0""",
-            (course, cid),
-        ).fetchone():
-            raise ValueError("Complete the explanation check first")
         mistakes, stars = drill_filters.parse(args)
-        if stars and node["stars"] < stars:
+        if stars and (node["stars"] or 1) < stars:
             raise LookupError("No matching concept")
         items = questions(
-            db, course, cid, mistakes, mastery.flag(args, "cram_24h_mode")
+            db,
+            course,
+            cid,
+            mistakes,
+            mastery.flag(args, "cram_24h_mode"),
+            timezone=args.get("timezone"),
+            question_id=args.get("question_id"),
         )
         if not items:
             raise LookupError("No questions")
@@ -151,6 +158,7 @@ def dispatch(db, data, course, action, args):
             concept_id=cid,
             qids=[q["id"] for q in items],
             lang=args.get("lang"),
+            timezone=args.get("timezone"),
         )
     if action == "note":
         from .cards import validate_card
@@ -247,23 +255,25 @@ def apply(db, data, course, task, args, material, text):
         )
     elif task == "generate":
         items = validate_questions(parse_json(text)["questions"], pages)
-        db.executemany(
-            """INSERT INTO questions(course,concept_id,page_id,stem,answer,analysis,options,label)
-            VALUES(?,?,?,?,?,?,?,?)""",
-            [
-                (
-                    course,
-                    cid,
-                    q["page_id"],
-                    q["stem"],
-                    q["answer"],
-                    q["analysis"],
-                    q["options"],
-                    GENERATED,
-                )
-                for q in items
-            ],
-        )
+        # A cache hit, retry or concurrent request may replay the same result.
+        # Recheck ownership under the writer lock and leave originals intact.
+        for q in items:
+            values = dict(q, course=course, cid=cid, label=GENERATED)
+            if not db.execute(
+                """SELECT 1 FROM active_pages p JOIN concept_pages cp ON cp.page_id=p.id
+                WHERE p.course=:course AND p.id=:page_id AND cp.concept_id=:cid""",
+                values,
+            ).fetchone():
+                raise ValueError("Source page changed")
+            db.execute(
+                """INSERT INTO questions(course,concept_id,page_id,stem,answer,analysis,options,label)
+                SELECT :course,:cid,:page_id,:stem,:answer,:analysis,:options,:label
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM questions WHERE course=:course AND concept_id=:cid
+                    AND page_id=:page_id AND stem=:stem AND label=:label AND parent IS NULL
+                )""",
+                values,
+            )
     else:
         card = validate_card(parse_json(text), pages)
         db.execute(
@@ -293,6 +303,7 @@ def request(data, course, task, cancel, on_delta=None, **args):
     try:
         with closing(connect(data)) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            sprint.guard(db, course, task, args)
             if cancel.is_set():
                 return dict(error="Cancelled")
             result["data"] = apply(

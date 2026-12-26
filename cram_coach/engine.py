@@ -2,8 +2,7 @@
 
 from collections import Counter
 
-from . import drill_filters, mastery, memory, rubric
-from datetime import date
+from . import drill_filters, mastery, memory, priority, rubric
 from decimal import Decimal, InvalidOperation
 from html import escape
 import json
@@ -94,55 +93,19 @@ def seed(db, course, en):
         )
 
 
-def choose(db, course, sprint, en, mistakes=False, stars=None, cram=False):
+def choose(
+    db, course, sprint, en, mistakes=False, stars=None, cram=False, *, timezone=None
+):
     if not db.execute(
         "select 1 from active_questions where course=?", (course,)
     ).fetchone():
         seed(db, course, en)
-    # Prioritize frequent exam items and repeat mistakes. Rotate once before retesting.
-    where, params = drill_filters.questions(course, mistakes, stars)
-    hide_t2 = mastery.outstanding(db, course, cram)
-    rows = db.execute(
-        f"""with history as (
-        select qid,max(id) as seen,sum(case when mistake_tag!='' then 1 else 0 end) as missed
-        from attempts where course=? group by qid)
-        select q.id,q.frequency,q.label,p.anchor!=p.title as anchor_core,
-               h.seen,coalesce(h.missed,0) as missed,{mastery.priority(cram)} rank_t0,tm.last_pass_at
-        from active_questions q join pages p on p.id=q.page_id
-        {mastery.JOIN}
-        left join history h on q.id=h.qid
-        WHERE q.course=? and q.parent is null AND (not ? or ft.tier IS NOT 'T2') {where}
-        order by rank_t0, (q.label='') desc,q.frequency desc,q.id""",
-        (course, course, hide_t2, *params),
-    ).fetchall()
+    rows = priority.ranked(
+        db, course, mistakes=mistakes, stars=stars, cram=cram, timezone=timezone
+    )
     if not rows:
         raise LookupError("未覆盖 / No material")
-    if rows[0]["rank_t0"] < 3:
-        rows = [r for r in rows if r["rank_t0"] == rows[0]["rank_t0"]]
-        sprint = False
-    maxfreq = rows[0]["frequency"]
-    if sprint:
-        rows = [
-            r
-            for r in rows
-            if r["frequency"] >= maxfreq or r["missed"] or r["anchor_core"]
-        ]
-    # Keep a high-priority question from permanently starving other review items.
-    if len(rows) > 1 and all(r["seen"] for r in rows):
-        latest = max(r["seen"] for r in rows)
-        rows = [r for r in rows if r["seen"] != latest]
-    candidate = min(
-        rows,
-        key=lambda r: (
-            r["last_pass_at"] or "",
-            bool(r["seen"]),
-            -int(not r["label"]),
-            -(r["frequency"] + r["missed"] * 3 + r["anchor_core"]),
-            r["seen"] or 0,
-            r["id"],
-        ),
-    )
-    return candidate["id"]
+    return rows[0].question_id
 
 
 def variant(db, q, en, heat):
@@ -223,7 +186,7 @@ def change_condition(db, q, en, heat):
 def insert_variant(db, q, item):
     # Repeating a lesson reuses the same FSRS card for the same verified item.
     existing = db.execute(
-        """SELECT id FROM questions WHERE course=? AND page_id=? AND parent=?
+        """SELECT id,variant_change FROM questions WHERE course=? AND page_id=? AND parent=?
         AND stem=? AND options=? AND answer=? AND analysis=? AND concept_id IS ?
         ORDER BY id LIMIT 1""",
         (
@@ -237,11 +200,19 @@ def insert_variant(db, q, item):
             q["concept_id"],
         ),
     ).fetchone()
+    change = (
+        json.dumps(item["change"], ensure_ascii=False) if item.get("change") else None
+    )
     if existing:
+        if change and not existing["variant_change"]:
+            db.execute(
+                "UPDATE questions SET variant_change=? WHERE id=?",
+                (change, existing[0]),
+            )
         return existing[0]
     return db.execute(
-        """insert into questions(course,page_id,stem,options,answer,label,parent,concept_id,analysis)
-        values (?,?,?,?,?,?,?,?,?)""",
+        """insert into questions(course,page_id,stem,options,answer,label,parent,concept_id,analysis,variant_change)
+        values (?,?,?,?,?,?,?,?,?,?)""",
         (
             q["course"],
             q["page_id"],
@@ -252,6 +223,7 @@ def insert_variant(db, q, item):
             q["id"],
             q["concept_id"],
             item.get("analysis", ""),
+            change,
         ),
     ).lastrowid
 
@@ -388,14 +360,33 @@ def mark_lines(q, response, en=False):
     return marked | dict(lines=result)
 
 
-def save_attempt(db, q, response, marked, media_id=None, uncertain=False):
+def save_attempt(
+    db, q, response, marked, media_id=None, uncertain=False, *, flags=None
+):
+    flags = flags or {}
+    # Commit the evidence of help with the attempt. A later confidence change
+    # may correct uncertainty, but cannot turn an open-book answer into recall.
+    pending = db.execute(
+        "UPDATE questions SET pending_hint=0 WHERE id=? AND course=? AND pending_hint=1",
+        (q["id"], q["course"]),
+    ).rowcount
+    mode = db.execute(
+        "SELECT mode FROM courses WHERE name=?", (q["course"],)
+    ).fetchone()[0]
+    assisted = bool(
+        pending
+        or mode != "closed"
+        or not mastery.flag(flags, "closed_book", True)
+        or mastery.flag(flags, "used_hint")
+        or mastery.flag(flags, "peeked_answer")
+    )
     if media_id is not None:
         from .media import read
 
         read(db, q["course"], media_id)
     attempt_id = db.execute(
-        """insert into attempts(course,qid,response,score,mistake_tag,feedback,uncertain)
-        values (?,?,?,?,?,?,?)""",
+        """insert into attempts(course,qid,response,score,mistake_tag,feedback,uncertain,assisted)
+        values (?,?,?,?,?,?,?,?)""",
         (
             q["course"],
             q["id"],
@@ -404,11 +395,14 @@ def save_attempt(db, q, response, marked, media_id=None, uncertain=False):
             marked["mistake_tag"] or ("uncertain" if uncertain else ""),
             json.dumps(marked["feedback"], ensure_ascii=False),
             uncertain,
+            assisted,
         ),
     ).lastrowid
     details = marked["lines"]
-    if "rubric" in marked:
-        details = dict(lines=details, rubric=marked["rubric"])
+    if "rubric" in marked or "tutor_mode" in marked:
+        details = {
+            k: marked[k] for k in ("lines", "rubric", "tutor_mode") if k in marked
+        }
     db.execute(
         "INSERT INTO practice_details(attempt_id,media_id,lines_json) VALUES(?,?,?)",
         (attempt_id, media_id, json.dumps(details, ensure_ascii=False)),
@@ -471,9 +465,17 @@ def sheet(db, course, mode, fmt, heat, en):
     )
 
 
-def keywords(q, en=False):
+def keywords(q, en=False, *, guided=False):
     calc = arithmetic(q["stem"])
     if calc:
+        if guided:
+            # Picking the operands and operation can solve a one-step exercise.
+            # Keep that work for the learner until their own result is in.
+            return (
+                ["Target → identify the unknown", "Rule → recall the relation"]
+                if en
+                else ["目标 → 先确定待求量", "原理 → 回忆适用的关系式"]
+            )
         m = calc[0]
         return [
             ("First value" if en else "已知量一") + " → " + m[1],
@@ -493,9 +495,7 @@ def keywords(q, en=False):
         ]
     tokens = re.findall(r"[A-Za-z0-9]+|[一-鿿]{2,5}", q["stem"])
     keys = list(
-        dict.fromkeys(
-            tokens + [q["title"], "Given" if en else "已知", "Goal" if en else "求解"]
-        )
+        dict.fromkeys(tokens + ["Given" if en else "已知", "Goal" if en else "求解"])
     )[:5]
     roles = ["Condition", "Target", "Context"] if en else ["条件", "目标", "背景"]
     return [roles[min(i, 2)] + " → " + key for i, key in enumerate(keys)]
@@ -575,7 +575,7 @@ def sync_mastery(db, q, concept, remaining):
     # A later easy item cannot erase an unresolved mistake. Retrying the
     # original or its single-condition variant can clear the same mistake.
     unresolved = db.execute(
-        """select 1 from attempts where (uncertain or score<100) and id in (
+        """select 1 from attempts where (uncertain or assisted or score<100) and id in (
           select max(a.id) from concept_pages cp join questions q on q.page_id=cp.page_id
           join attempts a on a.course=q.course and a.qid=q.id
           where cp.concept_id=? and q.course=? and (q.concept_id is null or q.concept_id=?)
@@ -604,12 +604,19 @@ def record_attempt(db, q, concept, options):
         memory.trace(db, course, "ungraded", attempt["response"], concept)
         return
     previous = db.execute(
-        "SELECT mistake_tag,note FROM review_logs WHERE attempt_id=?", (attempt["id"],)
+        "SELECT mistake_tag,note,mastery_level FROM review_logs WHERE attempt_id=?",
+        (attempt["id"],),
     ).fetchone()
     default = 1 if score != 100 else 2 if attempt["uncertain"] else 4
     level = options.get("mastery_level", default)
     if score is not None and type(level) is int and (level >= 2) != (score == 100):
         raise ValueError("Mastery level contradicts grade")
+    if type(level) is int and 0 <= level <= 5:
+        level = mastery.conservative_level(level, options)
+        if attempt["assisted"] or (
+            previous and previous["mastery_level"] <= 1 and score == 100
+        ):
+            level = min(level, 1)
     tag = options.get("mistake_tag")
     if tag is None and score != 100 and level == 1:
         if previous:
@@ -625,9 +632,10 @@ def record_attempt(db, q, concept, options):
         attempt_id=attempt["id"],
         mistake_tag=tag,
         note=options.get("note", previous["note"] if previous else ""),
+        accuracy=score / 100 if score is not None else None,
         **{
             k: options[k]
-            for k in ("duration_ms", "day_start", "timezone")
+            for k in ("duration_ms", "day_start", "timezone", "confidence")
             if k in options
         },
     )
@@ -659,8 +667,8 @@ def study(db, course, action, **kw):
     c = db.execute("select * from courses where name=?", (course,)).fetchone()
     if not c:
         raise LookupError("未覆盖 / No course")
-    days = (date.fromisoformat(c["exam"]) - date.today()).days if c["exam"] else None
-    sprint = days is not None and days <= 1
+    days = priority.exam_days(c["exam"], kw.get("timezone"))
+    sprint = days is not None and 0 <= days <= 1
     current = c["current"]
     step = c["step"] if current else 0
     intuition = c["intuition"]
@@ -681,8 +689,46 @@ def study(db, course, action, **kw):
 
     heat = mistakes(db, course)
     content = None
+    # A direct reveal must refer to the visible question and cannot produce
+    # a successful recall, even if the caller also supplies a correct answer.
+    direct = action == "practice_reveal"
+    if direct:
+        if (
+            not sprint
+            or not 1 <= step <= 4
+            or type(kw.get("id")) is not int
+            or current != kw["id"]
+        ):
+            raise ValueError("Speedrun is unavailable for this question")
+        step, intuition = 4, intuition or ("Viewed solution" if en else "速通看解答")
+        kw = {k: kw[k] for k in ("timezone", "day_start", "duration_ms") if k in kw}
+        kw.update(uncertain=True, peeked_answer=True)
+        action = "grade"
+    if action == "drill":
+        mistakes_only, stars = drill_filters.parse(kw)
+        rows = priority.ranked(
+            db,
+            course,
+            mistakes=mistakes_only,
+            stars=stars,
+            cram=mastery.flag(kw, "cram_24h_mode"),
+            timezone=kw.get("timezone"),
+        )
+        task = priority.target(rows, kw.get("question_id"))
+        kw.update(concept_id=task.concept_id, qids=[task.question_id])
+        action = "practice"
     if action == "practice":
         concept = kw["concept_id"]
+        if (
+            concept is not None
+            and c["coach_mode"] == "strict"
+            and db.execute(
+                """SELECT 1 FROM tutor_sessions WHERE course=? AND concept_id=?
+               AND mode='interactive' GROUP BY concept_id HAVING sum(status='completed')=0""",
+                (course, concept),
+            ).fetchone()
+        ):
+            raise ValueError("Complete the explanation check first")
         qids = kw["qids"]
         if not 1 <= len(qids) <= 3 or len(set(qids)) != len(qids):
             raise ValueError("Choose one to three questions")
@@ -693,23 +739,27 @@ def study(db, course, action, **kw):
         if step in (0, 6):
             cram = mastery.flag(kw, "cram_24h_mode")
             if queue:
-                where, params = drill_filters.questions(course, *filters)
-                if mastery.outstanding(db, course, cram):
-                    where += f" AND {mastery.pending(cram)}"
+                candidates = priority.ranked(
+                    db,
+                    course,
+                    cid=concept,
+                    mistakes=filters[0],
+                    stars=filters[1],
+                    cram=cram,
+                    timezone=kw.get("timezone"),
+                )
                 queue = [
-                    qid
-                    for qid in queue
-                    if db.execute(
-                        f"""SELECT 1 FROM active_questions q JOIN pages p ON p.id=q.page_id
-                        {mastery.JOIN} WHERE q.course=? AND q.id=? {where}""",
-                        (course, qid, *params),
-                    ).fetchone()
+                    task.question_id
+                    for task in candidates
+                    if task.question_id in queue and not task.ready_at
                 ]
             if queue:
                 current = queue.pop(0)
             else:
                 concept = None
-                current = choose(db, course, sprint, en, *filters, cram)
+                current = choose(
+                    db, course, sprint, en, *filters, cram, timezone=kw.get("timezone")
+                )
             step, intuition = 1, ""
         elif step in (1, 2, 5):
             step += 1
@@ -721,11 +771,20 @@ def study(db, course, action, **kw):
         if step != 3:
             raise ValueError("Reach step 3 first")
         intuition = required(kw.get("intuition"))
-        if re.search(
-            r"[=×÷*/^∑√≈≤≥<>$+]|[a-zA-Z0-9]\s*[−-]\s*\d|\\(?:frac|sum|sqrt)",
-            unicodedata.normalize("NFKC", intuition),
-        ) or not re.search(r"[^\W\d_]", intuition):
-            raise ValueError("Predict in words, without formulas")
+        source = rubric.math_key(q["anchor"] or "")
+        formula = (
+            source is not None
+            and "=" in source
+            and source == rubric.math_key(intuition)
+        )
+        if not formula and (
+            re.search(
+                r"[=×÷*/^∑√≈≤≥<>$+]|[a-zA-Z0-9]\s*[−-]\s*\d|\\(?:frac|sum|sqrt)",
+                unicodedata.normalize("NFKC", intuition),
+            )
+            or not re.search(r"[^\W\d_]", intuition)
+        ):
+            raise ValueError("Use words or the initial source formula")
         step = 4
     elif action in ("grade", "confidence"):
         uncertain = kw.get(
@@ -737,9 +796,13 @@ def study(db, course, action, **kw):
         if action == "grade":
             if step != 4 or not intuition:
                 raise ValueError("Submit intuition before grading")
-            response = required(kw.get("answer"))
+            response = "" if direct else required(kw.get("answer"))
             marked = mark_lines(q, response, en)
-            aid = save_attempt(db, q, response, marked, kw.get("media_id"))
+            if direct:
+                marked["tutor_mode"] = "speedrun"
+                if marked["score"] is not None:
+                    marked.update(score=0, passed=False)
+            aid = save_attempt(db, q, response, marked, kw.get("media_id"), flags=kw)
             db.execute(
                 "insert or ignore into taught(course,anchor) values (?,?)",
                 (course, q["anchor"]),
@@ -747,19 +810,24 @@ def study(db, course, action, **kw):
             step = 5
         elif step < 5:
             raise ValueError("Grade first")
+        else:
+            previous = db.execute(
+                """SELECT id,score,response FROM attempts WHERE course=? AND qid=?
+                   ORDER BY id DESC LIMIT 1""",
+                (course, current),
+            ).fetchone()
+            if previous is None or not previous["response"]:
+                raise ValueError("Cannot change the confidence of a revealed solution")
+            aid, score_value = previous["id"], previous["score"]
         db.execute(
             """update attempts set uncertain=?, mistake_tag=case when score<100
             then mistake_tag when ? then 'uncertain' else '' end
             where id=(select max(id) from attempts where course=? and qid=?)""",
             (uncertain, uncertain, course, current),
         )
-        if action == "confidence":
-            aid, score_value = db.execute(
-                "SELECT id,score FROM attempts WHERE course=? AND qid=? ORDER BY id DESC LIMIT 1",
-                (course, current),
-            ).fetchone()
-        else:
+        if action == "grade":
             score_value = marked["score"]
+        kw.setdefault("closed_book", c["mode"] == "closed" or action == "confidence")
         mastery.record(
             db,
             course,
@@ -768,9 +836,6 @@ def study(db, course, action, **kw):
             dict(
                 kw,
                 uncertain=uncertain,
-                closed_book=kw.get(
-                    "closed_book", c["mode"] == "closed" or action == "confidence"
-                ),
                 _edit_confidence=action == "confidence",
             ),
             kind="grade",
@@ -845,6 +910,8 @@ def study(db, course, action, **kw):
         exam_sentence="",
         days=days,
         sprint=sprint,
+        speedrun_available=sprint and 1 <= step <= 4,
+        tutor_mode="speedrun" if direct else "gated",
         score=int(score or 0),
         mistakes=sum(heat.values()),
         status=status,
@@ -874,13 +941,24 @@ def study(db, course, action, **kw):
         cite=citation(q),
         page_id=q["page_id"],
     )
+    if q["options"]:
+        out["retest"] = mastery.retest_info(db, course, current, kw.get("timezone"))
     if step >= 2:
-        out["keywords"] = keywords(q, en)
+        out["keywords"] = keywords(q, en, guided=step < 5)
     if step >= 4 and intuition:
         seen = db.execute(
             "select 1 from taught where course=? and anchor=?", (course, q["anchor"])
         ).fetchone()
-        out.update(anchor=q["anchor"], derivation=lesson(q, intuition, en, seen))
+        if step == 4:
+            start = ("Reuse" if en else "复用") if seen else ("Start" if en else "起点")
+            prompt = (
+                "Write the initial formula or principle and the givens before the result."
+                if en
+                else "先写起始公式或判断依据，列出已知条件，再写结论。"
+            )
+            out["derivation"] = [f"{start} · {prompt} {citation(q)}"]
+        else:
+            out.update(anchor=q["anchor"], derivation=lesson(q, intuition, en, seen))
     if step >= 5 and intuition:
         a = db.execute(
             "select * from attempts where course=? and qid=? order by id desc limit 1",
@@ -895,11 +973,14 @@ def study(db, course, action, **kw):
             saved = json.loads(details["lines_json"])
             # Historical attempts stored just the array of per-line marks.
             if isinstance(saved, dict):
-                out["rubric"] = saved["rubric"]
+                out.update(
+                    {k: saved[k] for k in ("rubric", "tutor_mode") if k in saved}
+                )
                 saved = saved["lines"]
             out.update(media_id=details["media_id"], line_grades=saved)
         log = db.execute(
-            "SELECT mastery_level,mistake_tag,note,card_id FROM review_logs WHERE attempt_id=?",
+            """SELECT mastery_level,mistake_tag,note,card_id,duration_ms,confidence,
+               calibration_gap FROM review_logs WHERE attempt_id=?""",
             (a["id"],),
         ).fetchone()
         out["srs"] = dict(log) if log else None
@@ -912,6 +993,7 @@ def study(db, course, action, **kw):
             passed=a["score"] == 100,
             mistake_tag=a["mistake_tag"],
             uncertain=bool(a["uncertain"]),
+            assisted=bool(a["assisted"]),
             rubric_label=RUBRIC if RUBRIC in feedback else "",
             review=f"🟡 {review} · {intuition} → {answer} {citation(q)}",
         )

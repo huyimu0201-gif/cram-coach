@@ -63,7 +63,14 @@ def test_problem_first_source_order_unlock_and_single_commit(lesson):
         lesson("tutor_reveal", session_id=sid)
     with pytest.raises(ValueError):
         lesson("tutor_reply", session_id=sid, message="12")
-    step = lesson("tutor_reply", session_id=sid, message="先看每排的格数")
+    for message, phase in [("用乘法", "setup"), ("3 × 4", "solve")]:
+        gate = lesson("tutor_reply", session_id=sid, message=message)
+        assert gate["phase"] == phase and "variant" not in gate
+        assert "将矩形光帆" not in str(gate)
+        assert lesson("tutor_state", session_id=sid, visual="steps")["blocks"] == []
+        with closing(connect(lesson.path)) as db, pytest.raises(LookupError):
+            media.read(db, "Orbit", aid)
+    step = lesson("tutor_reply", session_id=sid, message="12")
     assert step["phase"] == "variant"
     assert step["variant"] == {
         "stem": "4 × 4 = ?",
@@ -133,7 +140,9 @@ def test_prioritize_real_paper_and_verify_word_problem(lesson):
     assert first["problem"]["points"] == 6
     assert "行数乘" not in str(first)
     sid = first["session"]["id"]
-    state = lesson("tutor_reply", session_id=sid, message="面积是长乘宽")
+    lesson("tutor_reply", session_id=sid, message="面积是长乘宽")
+    lesson("tutor_reply", session_id=sid, message="长 8 米，宽 3 米")
+    state = lesson("tutor_reply", session_id=sid, message="24")
     assert state["variant"]["stem"] == "长 9 米，宽 3 米，求面积。"
     assert state["variant"]["verified"]
     result = lesson("tutor_reply", session_id=sid, message="9 × 3 = 27")
@@ -181,13 +190,15 @@ def test_model_requires_verbatim_evidence_and_private_response(
 
     monkeypatch.setattr(providers, "run", run)
     first = service.model(lesson.path, "lesson_start", "Orbit", id=1)
+    lesson("tutor_reply", session_id=first["session"]["id"], message="用乘法")
+    lesson("tutor_reply", session_id=first["session"]["id"], message="3 × 4")
     stream = []
     result = service.model(
         lesson.path,
         "tutor_reply",
         "Orbit",
         session_id=first["session"]["id"],
-        message="用乘法",
+        message="12",
         on_delta=stream.append,
     )
     assert result["phase"] == "variant"
@@ -220,6 +231,8 @@ def test_handwriting_is_graded_and_linked_only_once(lesson, monkeypatch, mode):
         first = lesson("lesson_start", id=1)
         params = dict(session_id=first["session"]["id"])
         lesson("tutor_reply", message="按排数相乘", **params)
+        lesson("tutor_reply", message="3 × 4", **params)
+        lesson("tutor_reply", message="12", **params)
         task, line = "tutor_reply", "4 × 4 = 16"
 
     def run(data, action, material, event, **kwargs):
@@ -285,7 +298,9 @@ def test_cancelled_or_locked_mid_derivation_never_unlocks_images(lesson, monkeyp
     cancel = threading.Event()
     start = lesson("lesson_start", id=1)
     sid = start["session"]["id"]
-    params = dict(session_id=sid, message="先划分行列")
+    lesson("tutor_reply", session_id=sid, message="分组相乘")
+    start = lesson("tutor_reply", session_id=sid, message="3 × 4")
+    params = dict(session_id=sid, message="12")
 
     def interrupted(*args, **kwargs):
         cancel.set()
@@ -318,9 +333,11 @@ def test_cancelled_or_locked_mid_derivation_never_unlocks_images(lesson, monkeyp
 
 def test_revisit_same_variant_reuses_one_card_and_manual_reveal_is_a_miss(lesson):
     for i in (0, 1):
-        start = lesson("lesson_start", id=1)
+        start = lesson("lesson_start", id=1, pages=[1])
         sid = start["session"]["id"]
         lesson("tutor_reply", session_id=sid, message="分组计数")
+        lesson("tutor_reply", session_id=sid, message="3 × 4")
+        lesson("tutor_reply", session_id=sid, message="12")
         if not i:
             first = lesson("tutor_reveal", session_id=sid)["grading"]
             assert first["score"] == 0 and first["passed"] is False

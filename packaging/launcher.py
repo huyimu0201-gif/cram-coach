@@ -1,4 +1,4 @@
-"""Double-click to serve, or pass regular cram-coach arguments."""
+"""Double-click to serve, or pass regular naiwa-coach arguments."""
 
 import sys
 

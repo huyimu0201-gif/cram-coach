@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   BookOpen,
-  CheckCircle2,
   ChevronDown,
   FileText,
   Loader2,
@@ -16,11 +15,12 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { PocketRecall } from './PocketRecall';
 import { ApiError } from '@/lib/api';
 import { EMPTY_ASSETS, getLensAsset, MASCOT_ASSETS } from '@/lib/assets';
 import { listOfflineCourses, pendingEvents, storageStatus } from '@/lib/offlinePwa';
 import { useStore, useWorkspace } from '@/lib/workspaceStore';
-import type { CourseInfo, Lang } from '@/lib/types';
+import type { CourseInfo, Lang, MobileEventInput } from '@/lib/types';
 import { cn } from '@/lib/utils';
 import { playSound } from '@/lib/prismSound';
 import { StreamMarkdown } from '@/components/ui/StreamMarkdown';
@@ -98,8 +98,6 @@ export function MobilePocketShell({
 
   // Interactive per-tab state
   const [onlyRed, setOnlyRed] = useState(false);
-  const [revealedQids, setRevealedQids] = useState<Record<number, boolean>>({});
-  const [clozeRevealed, setClozeRevealed] = useState<Record<number, boolean>>({});
   const [openNodeId, setOpenNodeId] = useState<number | null>(null);
 
   const storageInfo = useMemo(() => storageStatus(), []);
@@ -191,42 +189,22 @@ export function MobilePocketShell({
     }
   };
 
-  const recordT0Attempt = async (qid: number, correct: boolean, peeked = false) => {
+  const closed = (snapshot?.mode ?? courses.find(c => c.name === course)?.mode) === 'closed';
+  const recordAttempt = async (event: MobileEventInput) => {
     try {
-      await study.appendEvent({
-        course,
-        kind: 't0_attempt',
-        qid,
-        correct,
-        closed_book: !peeked,
-        peeked_answer: peeked,
-      });
-      setPendingCount((c) => c + 1);
-      playSound(correct && !peeked ? 'checkPass' : 'checkMiss');
+      await study.appendEvent(event);
+      setPendingCount(c => c + 1);
+      const correct = event.kind === 't0_attempt' ? event.correct : event.mastery_level >= 4;
+      playSound(correct && event.closed_book ? 'checkPass' : 'checkMiss');
       const msg = online
         ? lang === 'zh' ? '已记录，点右上「同步」立即回流' : 'Logged — tap Sync'
         : lang === 'zh' ? '已离线暂存，联网后自动同步' : 'Saved offline';
       showNotice(msg);
       toast.success(msg);
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
-    }
-  };
-
-  const recordCardReview = async (cardId: number, level: 1 | 2 | 3 | 4) => {
-    try {
-      await study.appendEvent({
-        course,
-        kind: 'review',
-        card_id: cardId,
-        mastery_level: level,
-        closed_book: true,
-      });
-      setPendingCount((c) => c + 1);
-      playSound(level >= 3 ? 'checkPass' : 'checkMiss');
-      toast.success(lang === 'zh' ? '已记录复习评分' : 'Review logged');
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      return false;
     }
   };
 
@@ -432,7 +410,7 @@ export function MobilePocketShell({
             </div>
           ) : (
             activeT0List.map((q) => {
-              const shown = Boolean(revealedQids[q.qid]);
+              const objective = /^[A-H]$|^[+-]?\d+(?:\.\d+)?$|[=＝]/.test(q.answer.trim());
               return (
                 <article key={q.qid} className="surface-card rounded-2xl p-4 space-y-3">
                   <div className="flex items-center justify-between text-[11px]">
@@ -448,42 +426,13 @@ export function MobilePocketShell({
                     <StreamMarkdown content={q.stem} lang={lang} />
                     {q.options ? <div className="mt-2 text-xs text-[var(--mute)] whitespace-pre-wrap">{q.options}</div> : null}
                   </div>
-                  {!shown ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setRevealedQids((p) => ({ ...p, [q.qid]: true }));
-                        playSound('flip');
-                      }}
-                      className="w-full rounded-xl bg-[var(--tint)] py-2.5 text-xs font-semibold text-[var(--accent)] cursor-pointer"
-                    >
-                      {lang === 'zh' ? '先思考再点开参考答案' : 'Tap to reveal answer'}
-                    </button>
-                  ) : (
-                    <div className="space-y-3">
-                      <div className="rounded-xl border border-[var(--good)]/35 bg-[var(--good-tint)]/40 p-3 text-xs space-y-1">
-                        <div className="font-bold text-[var(--good)]">{q.answer || '—'}</div>
-                        {q.analysis ? <div className="text-[var(--ink)] leading-relaxed">{q.analysis}</div> : null}
-                      </div>
-                      <div className="grid grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => void recordT0Attempt(q.qid, false, true)}
-                          className="rounded-xl border border-[var(--danger)]/40 bg-[var(--danger-tint)]/60 py-2.5 text-xs font-semibold text-[var(--danger)] cursor-pointer"
-                        >
-                          {lang === 'zh' ? '做错/偷看 (红牌)' : 'Missed / Peeked'}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void recordT0Attempt(q.qid, true, false)}
-                          className="cc-badge-good rounded-xl py-2.5 text-xs font-semibold cursor-pointer inline-flex items-center justify-center gap-1"
-                        >
-                          <CheckCircle2 className="size-3.5" />
-                          <span>{lang === 'zh' ? '闭卷独立做对' : 'Passed Solo'}</span>
-                        </button>
-                      </div>
+                  <PocketRecall key={snapshot.generated_at} course={snapshot.course} lang={lang}
+                    closed={closed} target={objective ? q.answer : undefined} qid={q.qid} record={recordAttempt}>
+                    <div className="rounded-xl border border-[var(--good)]/35 bg-[var(--good-tint)]/40 p-3 text-xs space-y-1">
+                      <div className="font-bold text-[var(--good)]">{q.answer || '—'}</div>
+                      {q.analysis ? <div className="text-[var(--ink)] leading-relaxed">{q.analysis}</div> : null}
                     </div>
-                  )}
+                  </PocketRecall>
                 </article>
               );
             })
@@ -497,64 +446,17 @@ export function MobilePocketShell({
             </div>
           ) : (
             snapshot.clozes.map((c, idx) => {
-              const shown = Boolean(clozeRevealed[idx]);
               return (
                 <article key={idx} className="surface-card rounded-2xl p-4 space-y-3">
                   <div className="text-sm font-medium text-[var(--ink)] whitespace-pre-wrap leading-relaxed">
                     {c.front}
                   </div>
-                  {!shown ? (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setClozeRevealed((p) => ({ ...p, [idx]: true }));
-                        playSound('flip');
-                      }}
-                      className="cc-cloze-capsule w-full py-2.5"
-                    >
-                      {lang === 'zh' ? '点击揭晓答案要点' : 'Reveal answer'}
-                    </button>
-                  ) : (
-                    <div className="space-y-2.5">
-                      <div className="rounded-xl border border-[var(--good)]/35 bg-[var(--good-tint)]/45 p-3 text-xs text-[var(--ink)] whitespace-pre-wrap">
-                        {c.back}
-                      </div>
-                      <div className="grid grid-cols-4 gap-1.5">
-                        {c.card_id !== undefined
-                          ? ([1, 2, 3, 4] as const).map((lv) => (
-                              <button
-                                key={lv}
-                                type="button"
-                                onClick={() => void recordCardReview(c.card_id!, lv)}
-                                className={cn(
-                                  'rounded-xl py-2 text-[11px] font-semibold cursor-pointer',
-                                  lv === 1 ? 'cc-badge-danger' : lv === 2 ? 'cc-badge-warn' : lv === 3 ? 'bg-[var(--tint)] text-[var(--accent)]' : 'cc-badge-good',
-                                )}
-                              >
-                                {lang === 'zh' ? ['', '再来', '猜对', '困难', '秒懂'][lv] : ['', 'Again', 'Guess', 'Hard', 'Good'][lv]}
-                              </button>
-                            ))
-                          : (
-                            <>
-                              <button
-                                type="button"
-                                onClick={() => void recordT0Attempt(c.qid!, false, false)}
-                                className="col-span-2 rounded-xl cc-badge-danger py-2 text-xs font-semibold cursor-pointer"
-                              >
-                                {lang === 'zh' ? '没记住' : 'Missed'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void recordT0Attempt(c.qid!, true, false)}
-                                className="col-span-2 rounded-xl cc-badge-good py-2 text-xs font-semibold cursor-pointer"
-                              >
-                                {lang === 'zh' ? '闭卷记住' : 'Remembered'}
-                              </button>
-                            </>
-                          )}
-                      </div>
+                  <PocketRecall key={snapshot.generated_at} course={snapshot.course} lang={lang}
+                    closed={closed} target={c.target} qid={c.qid} cardId={c.card_id} record={recordAttempt}>
+                    <div className="rounded-xl border border-[var(--good)]/35 bg-[var(--good-tint)]/45 p-3 text-xs text-[var(--ink)] whitespace-pre-wrap">
+                      {c.back}
                     </div>
-                  )}
+                  </PocketRecall>
                 </article>
               );
             })

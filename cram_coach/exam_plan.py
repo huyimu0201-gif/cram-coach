@@ -1,10 +1,11 @@
 """Deterministic, course-local paper selection and exact integer apportionment."""
 
 from collections import Counter, defaultdict, deque
+from datetime import datetime
 import json
 import re
 
-from . import cards, engine, mastery, memory
+from . import cards, engine, mastery, memory, priority
 from .graph import weak_chains
 
 
@@ -95,28 +96,31 @@ def identity(q):
     return (" ".join(q["stem"].split()), " ".join((q["options"] or "").split()))
 
 
-def draw(db, course, now, count, slots):
-    # A prerequisite breaks ties without changing the point allocation formula.
+def draw(db, course, now, count, slots, *, timezone=None):
+    # Reuse the practice order. The existing point allocation still handles
+    # per-concept errors, mock-only answers and integer blueprint constraints.
+    work = priority.ranked(
+        db, course, now=datetime.fromisoformat(now), timezone=timezone
+    )
     roots = [r["concept_id"] for r in weak_chains(db, course)]
     rows = db.execute(
         _RISK
-        + f"""
+        + """
       SELECT q.id,q.stem,q.options,q.answer,q.analysis,q.label,q.page_id,
              p.filename,p.num,r.cid,r.chapter,r.weight
-      FROM active_questions q JOIN pages p ON p.id=q.page_id
-      {mastery.JOIN}
+      FROM json_each(:work) j JOIN active_questions q ON q.id=j.value
+      JOIN pages p ON p.id=q.page_id
       JOIN concept_pages m ON m.page_id=q.page_id JOIN risks r ON r.cid=m.concept_id
       WHERE q.course=:course AND q.parent IS NULL
         AND (q.concept_id IS NULL OR q.concept_id=r.cid)
-        AND (NOT :hide_t2 OR ft.tier IS NOT 'T2')
-      ORDER BY {mastery.priority()}, (q.label='') DESC,r.weight DESC,
+      ORDER BY j.key,r.weight DESC,
                (r.cid IN (SELECT value FROM json_each(:roots))) DESC,
                q.frequency DESC,q.id,r.cid""",
         {
             "course": course,
             "now": now,
             "roots": json.dumps(roots),
-            "hide_t2": mastery.outstanding(db, course),
+            "work": json.dumps([t.question_id for t in work]),
         },
     )
     needs = Counter(t for t, _ in slots) if slots else Counter(any=count)

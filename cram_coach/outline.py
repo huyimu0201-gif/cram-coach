@@ -3,12 +3,12 @@
 import heapq
 import json
 from collections import defaultdict
-from datetime import date, timedelta
+
+from . import priority
 
 
-def index(db, course):
-    """Index only unassigned pages, including additions after a model merge."""
-    missing = db.execute(
+def unassigned(db, course):
+    return db.execute(
         """
         SELECT p.id, f.path, p.filename, p.title, p.anchor,
         (SELECT count(*) FROM questions q WHERE q.page_id=p.id AND q.label='') n
@@ -19,6 +19,11 @@ def index(db, course):
         ORDER BY p.id""",
         (course,),
     ).fetchall()
+
+
+def index(db, course):
+    """Index only unassigned pages, including additions after a model merge."""
+    missing = unassigned(db, course)
     if not missing:
         return
     groups = {
@@ -55,8 +60,8 @@ def index(db, course):
 
 def schedule(nodes, emergency):
     by_id = {n["id"]: n for n in nodes}
-    highest = max((n["stars"] for n in nodes), default=3)
-    pending = [n["id"] for n in nodes if n["stars"] == highest]
+    highest = max((n["stars"] or 1 for n in nodes), default=3)
+    pending = [n["id"] for n in nodes if (n["stars"] or 1) == highest]
     core = set()
     while pending:
         key = pending.pop()
@@ -68,7 +73,13 @@ def schedule(nodes, emergency):
     def push(n):
         weakness = (3 - n["mastery"]) * 2 + (2 - n["assessment"])
         heapq.heappush(
-            ready, (emergency and not n["core"], -(n["stars"] * 3 + weakness), n["id"])
+            ready,
+            (
+                emergency and not n["core"],
+                n.get("priority_rank", float("inf")),
+                -((n["stars"] or 1) * 3 + weakness),
+                n["id"],
+            ),
         )
 
     for n in nodes:
@@ -91,39 +102,12 @@ def schedule(nodes, emergency):
     return ordered
 
 
-def timeline(days, hours, offset=0):
-    if days is None or days < 0:
-        return []
-    minutes = max(1, round(hours * 60))
-    count = max(1, days)
-    total = count * minutes
-    cuts = (0, round(total * 0.5), round(total * 0.8), total)
-    plan = []
-    if type(offset) is not int or offset < 0:
-        raise ValueError("Invalid offset")
-    for i in range(offset, min(count, offset + 366)):
-        portions = [
-            max(0, min(b, minutes * (i + 1)) - max(a, minutes * i))
-            for a, b in zip(cuts, cuts[1:])
-        ]
-        plan.append(
-            dict(
-                date=(date.today() + timedelta(days=i)).isoformat(),
-                **dict(zip(("learn", "reinforce", "sprint"), portions)),
-            )
-        )
-    return plan
-
-
-def overview(db, course, plan=False, offset=0):
+def overview(db, course, plan=False, offset=0, *, args=None):
+    options = dict(args or {}, offset=offset)
     settings = db.execute(
         "SELECT exam,daily_hours FROM courses WHERE name=?", (course,)
     ).fetchone()
-    days = (
-        (date.fromisoformat(settings["exam"]) - date.today()).days
-        if settings["exam"]
-        else None
-    )
+    days = priority.exam_days(settings["exam"], options.get("timezone"))
     emergency = days is not None and 0 <= days <= 3
     rows = db.execute(
         """
@@ -136,14 +120,24 @@ def overview(db, course, plan=False, offset=0):
         (course,),
     )
     nodes = [{**r, "prereqs": json.loads(r["prereqs"])} for r in rows]
-    hours = settings["daily_hours"]
-    return dict(
-        concepts=schedule(nodes, emergency),
-        daily_hours=hours,
-        days=days,
-        emergency=emergency,
-        plan=timeline(days, hours, offset) if plan else [],
-        plan_more=bool(plan and days and days > offset + 366),
+    allocation = priority.build(db, course, options, calendar=True) if plan else {}
+    if plan:
+        ranks = {}
+        for i, item in enumerate(allocation["queue"] + allocation["postponed"], 1):
+            ranks.setdefault(item["concept_id"], i)
+        for node in nodes:
+            if node["id"] in ranks:
+                node["priority_rank"] = ranks[node["id"]]
+    return (
+        dict(
+            concepts=schedule(nodes, emergency),
+            daily_hours=settings["daily_hours"],
+            days=days,
+            emergency=emergency,
+            plan=[],
+            plan_more=False,
+        )
+        | allocation
     )
 
 

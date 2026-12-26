@@ -1,11 +1,11 @@
 """Read-only dashboards. Never materialize a card back or solution in a dashboard."""
 
-from datetime import date, datetime, UTC
+from datetime import datetime, UTC
 from math import ceil, floor, log1p
 
-from . import mastery, mock_exam, srs
+from . import mastery, mock_exam, priority, srs
 from .graph import weak_chains
-from .drill_filters import RED
+from .drill_filters import RED, latest_review
 
 
 class ExamLocked(ValueError):
@@ -14,9 +14,20 @@ class ExamLocked(ValueError):
         self.lock = lock
 
 
+# Reads (including tutor_state and mock_get), exports and library administration
+# remain available while a course is on the shelf. Freeze learning progress.
+_ACTIVE_STUDY = frozenset(
+    "drill practice next submit-intuition grade confidence variant tag practice_reveal "
+    "priority_queue review flashcards t0_attempt evergreen srs_optimize assess mastery "
+    "lesson_start tutor_start tutor_next tutor_hint tutor_reveal tutor_reply tutor_followup "
+    "mock_create mock_save mock_submit mock_adjudicate teach rethink followup generate "
+    "lens_run explain diagnose vision_solve vision_save little_ask".split()
+)
+
+
 def guard(db, course, action, args):
     if (
-        action in {"drill", "lens_run", "review", "t0_attempt", "evergreen"}
+        action in _ACTIVE_STUDY
         and db.execute(
             "SELECT 1 FROM courses WHERE name=? AND status='archived'", (course,)
         ).fetchone()
@@ -32,28 +43,29 @@ def guard(db, course, action, args):
     return lock
 
 
-def _stats(db, row, now, cram=False):
+def _stats(db, row, now, cram=False, timezone=None):
     name = row["name"]
-    days = (
-        (date.fromisoformat(row["exam"]) - date.today()).days if row["exam"] else None
+    days = priority.exam_days(row["exam"], timezone, now)
+    locked = bool(mock_exam.closed_lock(db, name))
+    progress = mastery.progress(
+        db,
+        name,
+        cram,
+        0 if locked or row["status"] == "archived" else 10,
+        variants=False,
+        timezone=timezone,
     )
+    hold_t2 = progress["remaining"] and (days is None or days >= 0)
     due, red = db.execute(
         f"""
-        SELECT count(*), count(*) FILTER(WHERE {RED})
-        FROM scheduled_cards s LEFT JOIN review_logs l
-          ON l.id=(SELECT max(id) FROM review_logs WHERE card_id=s.id)
-        WHERE s.course=? AND s.due_at<=?""",
-        (name, now),
+        SELECT count(*), count(*) FILTER(WHERE {RED} OR (tm.red_card AND {srs._TIER}='T0'))
+        FROM scheduled_cards c LEFT JOIN review_logs l ON l.id={latest_review("c")}
+        LEFT JOIN t0_mastery tm ON tm.qid=c.question_id AND tm.course=c.course
+        WHERE c.course=? AND c.due_at<=? AND (NOT ? OR {srs._TIER} IS NOT 'T2')""",
+        (name, now.isoformat(), hold_t2),
     ).fetchone()
-    locked = bool(mock_exam.closed_lock(db, name))
     return dict(
-        t0_mastery=mastery.progress(
-            db,
-            name,
-            cram,
-            0 if locked or row["status"] == "archived" else 10,
-            variants=False,
-        ),
+        t0_mastery=progress,
         course=name,
         status=row["status"],
         term=row["term"],
@@ -66,7 +78,8 @@ def _stats(db, row, now, cram=False):
 
 
 def overview(db, args):
-    now = datetime.now(UTC).isoformat()
+    now = datetime.now(UTC)
+    zone = mastery.user_zone(args.get("timezone"))
     rows = db.execute(
         "SELECT name,exam,daily_hours,status,term FROM courses WHERE status='active' ORDER BY name"
     ).fetchall()
@@ -75,7 +88,9 @@ def overview(db, args):
     )
     if type(minutes) is not int or not 1 <= minutes <= 1440:
         raise ValueError("Invalid minutes")
-    items = [_stats(db, r, now, mastery.flag(args, "cram_24h_mode")) for r in rows]
+    items = [
+        _stats(db, r, now, mastery.flag(args, "cram_24h_mode"), zone.key) for r in rows
+    ]
     for item in items:
         roots = [] if item["locked"] else weak_chains(db, item["course"])
         item["recommended"] = roots[0] if roots else None
@@ -100,13 +115,15 @@ def overview(db, args):
         order = sorted(range(len(items)), key=lambda i: items[i][key] - shares[i])
         for i in order[: budget - sum(x[key] for x in items)]:
             items[i][key] += 1
-    return dict(courses=items, minutes=minutes, date=date.today().isoformat())
+    return dict(
+        courses=items, minutes=minutes, date=now.astimezone(zone).date().isoformat()
+    )
 
 
-def dashboard(db, course, cram_24h_mode=False):
+def dashboard(db, course, cram_24h_mode=False, *, timezone=None):
     row = db.execute("SELECT * FROM courses WHERE name=?", (course,)).fetchone()
     now = datetime.now(UTC)
-    stats = _stats(db, row, now.isoformat(), cram_24h_mode)
+    stats = _stats(db, row, now, cram_24h_mode, timezone)
     active = db.execute(
         """SELECT * FROM mock_exams WHERE course=? AND status='active'
         ORDER BY mode='closed' DESC,id DESC LIMIT 1""",
@@ -137,7 +154,16 @@ def dashboard(db, course, cram_24h_mode=False):
                     "question_id",
                 )
             }
-            for c in srs.due_cards(db, course, now.isoformat(), 50, cram=cram_24h_mode)
+            for c in srs.due_cards(
+                db,
+                course,
+                now,
+                50,
+                cram=cram_24h_mode,
+                timezone=timezone,
+                post_exam=stats["days"] is not None and stats["days"] < 0,
+                order={} if stats["due_count"] < 2 else None,
+            )
         ]
         weak = srs._radar(db, course)["weak_points"][:5]
         last = db.execute(

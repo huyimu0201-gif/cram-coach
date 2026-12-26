@@ -15,6 +15,7 @@ from urllib.parse import unquote
 from xml.etree import ElementTree as ET
 from zipfile import ZipFile
 
+from . import omml
 from .media import MAX_PIXELS
 
 # PDFium requires serialization, including concurrent preview and ingest calls.
@@ -141,23 +142,40 @@ def _pictures(node, rels, read):
             yield read(name)
 
 
+def _content(node):
+    # PowerPoint often wraps an equation and its fallback picture in two
+    # alternate representations. Read the math branch once, in document order.
+    if _tag(node) != "AlternateContent":
+        return node
+    for child in node:
+        if child.find(".//{*}oMath") is not None:
+            return (child,)
+    return node[:1]
+
+
+def _inline(node):
+    tag = _tag(node)
+    if tag in ("oMath", "oMathPara"):
+        yield omml.math(node)
+    elif tag == "t":
+        yield node.text or ""
+    elif tag == "tab":
+        yield "\t"
+    elif tag == "br":
+        yield "\f" if _attr(node, "type") == "page" else "\n"
+    else:
+        for child in _content(node):
+            yield from _inline(child)
+
+
 def _paragraph(node):
-    fields = []
-    for item in node.iter():
-        tag = _tag(item)
-        if tag == "t":
-            fields.append(item.text or "")
-        elif tag == "tab":
-            fields.append("\t")
-        elif tag == "br":
-            fields.append("\f" if _attr(item, "type") == "page" else "\n")
-    return "".join(fields).strip(" \r\n\t")
+    return "".join(_inline(node)).strip(" \r\n\t")
 
 
 def _lines(node):
     """Descend groups and graphic frames, keeping each table row on one line."""
     tag = _tag(node)
-    if tag == "p":
+    if tag in ("p", "oMath", "oMathPara"):
         text = _paragraph(node)
         if text:
             yield text
@@ -166,7 +184,7 @@ def _lines(node):
         if any(cells):
             yield " | ".join(cells)
     else:
-        for child in node:
+        for child in _content(node):
             yield from _lines(child)
 
 
@@ -187,6 +205,12 @@ def _styles(package):
 def _segments(text, limit=1800):
     """Break oversized paragraphs on a sentence boundary where possible."""
     start = 0
+    formulas = iter(
+        re.finditer(r"(\${1,2})(?:\\.|[^$\\])+\1", text)
+        if len(text) > limit and "$" in text
+        else ()
+    )
+    formula = next(formulas, None)
     while len(text) - start > limit:
         split = (
             max(
@@ -196,6 +220,10 @@ def _segments(text, limit=1800):
             + 1
         )
         end = split or start + limit
+        while formula and formula.end() <= end:
+            formula = next(formulas, None)
+        if formula and formula.start() < end:
+            end = formula.start() if formula.start() > start else formula.end()
         yield text[start:end]
         start = end
     if start < len(text):
@@ -227,6 +255,20 @@ def _heading_level(node, styles):
     return None
 
 
+def _image_only(lines, images):
+    """A slide number or question label is not a usable text layer."""
+    if not images:
+        return False
+    visible = "\n".join(lines).partition("【演讲者备注】")[0].strip()
+    return not visible or bool(
+        re.fullmatch(
+            r"(?:第?\s*\d+\s*[题页]|(?:例题?|习题|练习题?|试题|question|slide|exercise)?\s*\d+)[、.：:]?",
+            visible,
+            re.I,
+        )
+    )
+
+
 def word(blob):
     pages, lines, images = [], [], []
     headings = {}
@@ -240,7 +282,7 @@ def word(blob):
                     "\n".join(lines),
                     images,
                     " / ".join(headings.values()),
-                    bool(images) and not lines,
+                    _image_only(lines, images),
                 )
             )
             lines.clear()
@@ -322,61 +364,15 @@ def slides(blob):
                     lines.extend(["【演讲者备注】", *text])
                 pictures.extend(_pictures(notes, _relations(package, name), read))
             pages.append(
-                Page("\n".join(lines), pictures, heading, not lines and bool(pictures))
+                Page("\n".join(lines), pictures, heading, _image_only(lines, pictures))
             )
     return pages
 
 
-def _read_columns(boxes, width, layout=None):
-    """Top-down bands, then left column before right when there is a gutter."""
-    rows = []
-    for x, b, r, t, text in sorted(boxes, key=lambda v: (-v[3], v[0])):
-        if not rows or abs(t - rows[-1][0][3]) > max(2, (t - b) * 0.45):
-            rows.append([])
-        rows[-1].append((x, b, r, t, text))
+def _read_columns(boxes, width, layout=None, rules=()):
+    from . import pdf_layout
 
-    def render(row):
-        result = ""
-        end = None
-        for x, b, r, t, text in sorted(row):
-            if end is not None and x - end > max(1, (t - b) * 0.18):
-                result += " "
-            result += text
-            end = r
-        if layout is not None:
-            layout.append(
-                (
-                    min(item[0] for item in row),
-                    min(item[1] for item in row),
-                    max(item[2] for item in row),
-                    max(item[3] for item in row),
-                )
-            )
-        return result.strip()
-
-    left, right, result = [], [], []
-    center = width / 2
-    for row in [*rows, []]:
-        a = [item for item in row if item[2] < center - width * 0.01]
-        b = [item for item in row if item[0] > center + width * 0.01]
-        if row and len(a) + len(b) == len(row):
-            if a:
-                left.append(a)
-            if b:
-                right.append(b)
-            continue
-        # Avoid interpreting single split lines (e.g. a formula) as columns.
-        if min(len(left), len(right)) < 2:
-            result.extend(
-                render(items) for items in sorted(left + right, key=lambda v: -v[0][3])
-            )
-        else:
-            result.extend(render(items) for items in left + right)
-        left.clear()
-        right.clear()
-        if row:
-            result.append(render(row))
-    return "\n".join(result)
+    return pdf_layout.read(boxes, width, layout, rules)
 
 
 def _pdf_text(page, pdfium, layout=None):
@@ -397,8 +393,18 @@ def _pdf_text(page, pdfium, layout=None):
                 if value.strip():
                     boxes.append((*obj.get_bounds(), value))
             bounds = [] if layout is not None else None
-            ordered = _read_columns(boxes, page.get_width(), bounds)
-            if len("".join(ordered.split())) >= len("".join(plain.split())):
+            rules = []
+            for obj in page.get_objects(filter=[pdfium.raw.FPDF_PAGEOBJ_PATH]):
+                if not obj.level:
+                    try:
+                        rules.append(obj.get_bounds())
+                    except pdfium.PdfiumError:
+                        # A degenerate drawing path has no usable bounds.
+                        # It must not disable the page's text-column layout.
+                        continue
+            ordered = _read_columns(boxes, page.get_width(), bounds, rules)
+            clean = ordered.replace(" | ", " ")
+            if len("".join(clean.split())) >= len("".join(plain.split())):
                 if bounds is not None and len(ordered.splitlines()) == len(bounds):
                     layout.extend(bounds)
                 return ordered

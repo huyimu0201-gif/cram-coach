@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath $PSScriptRoot
 try {
     foreach ($file in 'docs\assets\app-icon.ico', 'cram_coach\static\index.html',
-                     'cram_coach\static\favicon.ico') {
+                     'cram_coach\static\favicon.ico', 'cram_coach\glossary.tsv') {
         if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
             throw "Missing application resource: $file"
         }
@@ -17,9 +17,9 @@ try {
     if ($LASTEXITCODE) {
         throw 'Install the project and PyInstaller 6 in the selected Python environment.'
     }
-    & $Python -m PyInstaller --noconfirm --distpath dist --workpath build\pyinstaller packaging\cram-coach.spec
+    & $Python -m PyInstaller --noconfirm --distpath dist --workpath build\pyinstaller packaging\naiwa-coach.spec
     if ($LASTEXITCODE) { throw 'PyInstaller failed.' }
-    Get-Item -LiteralPath '.\dist\Cram-Coach.exe'
+    Get-Item -LiteralPath '.\dist\NaiWa-Coach.exe'
 } finally {
     Pop-Location
 }

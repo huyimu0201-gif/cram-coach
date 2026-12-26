@@ -7,7 +7,7 @@ import json
 import re
 import string
 
-from . import outline
+from . import drill_filters, mastery
 
 
 def markdown(text):
@@ -44,20 +44,62 @@ def _dependencies(rows):
     return deps, tuple(TopologicalSorter(deps).static_order())
 
 
-def weak_chains(db, course, rows=None, topology=None):
-    """Project unresolved L2 items onto the active DAG, crossing healthy gaps.
+def _weaknesses(db, course):
+    """Read direct evidence, even before a learner has created any L2 notes."""
+    counts = defaultdict(
+        lambda: dict(memory_count=0, t0_red=0, review_red=0, fsrs_lapses=0)
+    )
+    for cid, n in db.execute(
+        """SELECT concept_id,sum(count) FROM memories
+        WHERE course=? AND layer='L2' AND mastered=0 AND count>0
+          AND concept_id IS NOT NULL GROUP BY concept_id""",
+        (course,),
+    ):
+        counts[cid]["memory_count"] = n
+    # Do not implicate every topic on a shared page when there is no explicit
+    # owner. An assigned question or a unique active page link is required.
+    for cid, n in db.execute(
+        f"""WITH owners AS (
+            SELECT q.id,min(c.id) cid FROM active_questions q
+            JOIN pages p ON p.id=q.page_id {mastery.JOIN}
+            JOIN concept_pages cp ON cp.page_id=q.page_id
+            JOIN concepts c ON c.id=cp.concept_id AND c.course=q.course AND c.active
+            WHERE q.course=? AND {mastery.ORIGINAL} AND tm.red_card
+            AND (q.concept_id IS NULL OR q.concept_id=c.id)
+            GROUP BY q.id HAVING count(*)=1
+        ) SELECT cid,count(*) FROM owners GROUP BY cid""",
+        (course,),
+    ):
+        counts[cid]["t0_red"] = n
+    for cid, lapses, red in db.execute(
+        f"""WITH unresolved AS (
+            SELECT coalesce(s.concept_id,q.concept_id,(
+                SELECT min(c.id) FROM concept_pages cp JOIN concepts c ON c.id=cp.concept_id
+                WHERE cp.page_id=q.page_id AND c.course=s.course AND c.active
+                HAVING count(*)=1
+            )) cid, s.lapses, {drill_filters.RED} red
+            FROM scheduled_cards s
+            LEFT JOIN review_logs l ON l.id={drill_filters.latest_review("s")}
+            LEFT JOIN active_questions q ON q.id=s.question_id AND q.course=s.course
+            WHERE s.course=? AND (s.lapses>0 OR {drill_filters.RED})
+            AND (s.question_id IS NULL OR q.id IS NOT NULL)
+        )
+        SELECT cid,sum(lapses),count(*) FILTER (WHERE red) FROM unresolved
+        WHERE cid IS NOT NULL GROUP BY cid""",
+        (course,),
+    ):
+        counts[cid].update(fsrs_lapses=lapses, review_red=red)
+    return counts
+
+
+def weak_chains(db, course, rows=None, topology=None, *, counts=None):
+    """Project memory, red-card and lapse evidence onto the active DAG.
 
     Keep one longest witness per root and target. A diamond must not multiply
     missed points. Unknown mastery is not evidence of a weak prerequisite.
     """
-    counts = dict(
-        db.execute(
-            """SELECT concept_id,sum(count) FROM memories
-        WHERE course=? AND layer='L2' AND mastered=0 AND count>0
-          AND concept_id IS NOT NULL GROUP BY concept_id""",
-            (course,),
-        )
-    )
+    if counts is None:
+        counts = _weaknesses(db, course)
     if not counts:
         return []
     if rows is None:
@@ -90,9 +132,17 @@ def weak_chains(db, course, rows=None, topology=None):
                     affected=0,
                     depth=-1,
                     end=cid,
+                    memory_count=0,
+                    t0_red=0,
+                    review_red=0,
+                    fsrs_lapses=0,
                 ),
             )
-            info["count"] += counts[cid]
+            # One failure may be simultaneously a lapse, a T0 red card and
+            # an L2 note. Report each signal, aggregate a conservative count.
+            info["count"] += max(counts[cid].values())
+            for signal, amount in counts[cid].items():
+                info[signal] += amount
             info["affected"] += 1
             if info["depth"] < distance:
                 info.update(depth=distance, end=cid)
@@ -112,12 +162,9 @@ def weak_chains(db, course, rows=None, topology=None):
 
 
 def graph(db, course):
-    if db.execute(
-        "SELECT 1 FROM courses WHERE name=? AND status='active'", (course,)
-    ).fetchone():
-        outline.index(db, course)
     rows = _rows(db, course)
     topology = _dependencies(rows)
+    counts = _weaknesses(db, course)
     deps, _ = topology
     sessions = {
         cid: (step, bool(completed))
@@ -149,7 +196,10 @@ def graph(db, course):
         if level is None:
             level = (0, 1, 3, 4)[row["mastery"]]
         status = "learning"
-        if level >= 4 and (completed or not step):
+        signals = counts.get(cid, {})
+        if signals.get("t0_red") or signals.get("review_red"):
+            status = "weak"
+        elif level >= 4 and (completed or not step):
             status = "mastered"
         elif level <= 2:
             if row["mastery_level"] is not None or level:
@@ -167,6 +217,9 @@ def graph(db, course):
                 tutor_step=step,
                 tutor_completed=completed,
                 fsrs_due_count=due.get(cid, 0),
+                t0_red=signals.get("t0_red", 0),
+                review_red=signals.get("review_red", 0),
+                fsrs_lapses=signals.get("fsrs_lapses", 0),
                 status=status,
             )
         )
@@ -183,5 +236,5 @@ def graph(db, course):
         edges=edges,
         mermaid="\n".join(lines),
         markmap_md="\n".join(mind),
-        weak_chains=weak_chains(db, course, rows, topology),
+        weak_chains=weak_chains(db, course, rows, topology, counts=counts),
     )

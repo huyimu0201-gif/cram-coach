@@ -162,13 +162,13 @@ def practice(db, course, q, out):
         out["practice_concept"] or q["concept_id"],
         pid,
         qid,
-        step >= 4 and "=" in (q["anchor"] or ""),
+        step >= 5 and "=" in (q["anchor"] or ""),
         q["num"],
     )
     pics = out["inline_media"]
     if not q["parent"]:
         pics.extend(pictures(db, course, "question", pid, qid))
-    if step >= 4:
+    if step >= 5:
         used = {p["media_id"] for p in pics}
         role = "formula" if "=" in (q["anchor"] or "") else "lecture"
         pics.extend(

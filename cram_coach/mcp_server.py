@@ -2,10 +2,10 @@
 
 import json
 import sys
-from . import service
+from . import __version__, service
 
 COURSE = {"course": "string"}
-MODE = {"cram_24h_mode": "boolean"}
+MODE = {"cram_24h_mode": "boolean", "timezone": "string"}
 # Service action, human description, required parameters and optional parameters.
 TOOLS = {
     "list_courses": (
@@ -61,6 +61,8 @@ TOOLS = {
             "note": "string",
             "duration_ms": "integer",
             "timezone": "string",
+            "confidence": "number",
+            "recall_score": "number",
             "closed_book": "boolean",
             "peeked_answer": "boolean",
             "used_hint": "boolean",
@@ -79,7 +81,7 @@ TOOLS = {
         {},
     ),
 }
-TYPES = {"string": str, "integer": int, "boolean": bool}
+TYPES = {"string": (str,), "integer": (int,), "boolean": (bool,), "number": (int, float)}
 VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 
 
@@ -105,7 +107,7 @@ def call(data, params):
         not isinstance(args, dict)
         or not required.keys() <= args.keys()
         or any(
-            k not in fields or type(v) is not TYPES[fields[k]] for k, v in args.items()
+            k not in fields or type(v) not in TYPES[fields[k]] for k, v in args.items()
         )
         or ("course" in args and not args["course"].strip())
     ):
@@ -156,7 +158,7 @@ def dispatch(data, req):
         result = dict(
             protocolVersion=version if version in VERSIONS else VERSIONS[0],
             capabilities={"tools": {"listChanged": False}},
-            serverInfo=dict(name="cram-coach", version="5.0.0"),
+            serverInfo=dict(name="naiwa-coach", version=__version__),
         )
     elif method == "ping":
         result = {}

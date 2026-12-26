@@ -3,26 +3,40 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "cram-coach"
+name = "naiwa-coach"
 version = "5.0.0"
 dependencies = [
     "fsrs>=6.3.4,<7", "genanki>=0.13.1,<0.14", "tzlocal>=5",
     "pypdfium2>=5", "Pillow>=10", "pypdf", "python-docx", "python-pptx",
 ]
 requires-python = ">=3.11"
-description = "Local-first exam practice with page citations"
+description = "NaiWa Coach — local-first study and exam practice with page citations"
 readme = "README.md"
 license = {text="MIT"}
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "ruff>=0.12"]
 documents = []
 
 [project.scripts]
+naiwa-coach = "cram_coach.cli:main"
 cram-coach = "cram_coach.cli:main"
+
+[tool.ruff]
+target-version = "py311"
+extend-exclude = [
+    "build", "dist", ".venv", ".tox", "node_modules", "*.egg-info",
+    "cram_coach/static", ".pytest_cache", ".ruff_cache", "__pycache__",
+]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W291", "W292", "W293", "B006", "B008", "B023", "B904"]
 
 [tool.setuptools.packages.find]
 include = ["cram_coach*"]
 
 [tool.setuptools.package-data]
-cram_coach = ["static/*", "static/assets/*", "static/vendor/katex/*", "static/vendor/katex/fonts/*.woff2", "demo/*/*"]
+cram_coach = [
+    "static/*", "static/assets/*", "static/vendor/katex/*", "static/vendor/katex/fonts/*.woff2",
+    "demo/*/*", "glossary.tsv",
+]

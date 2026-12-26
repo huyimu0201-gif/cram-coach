@@ -120,7 +120,7 @@ def _create(db, course, args, model, context_limit):
     _begin(db, course, "mock_create", args)
     outline.index(db, course)
     now = _now().isoformat()
-    chosen, needs = exam_plan.draw(db, course, now, count, slots)
+    chosen, needs = exam_plan.draw(db, course, now, count, slots, timezone=args.get("timezone"))
     if model and needs:
         db.commit()
         staged = exam_plan.supplement(
@@ -128,12 +128,12 @@ def _create(db, course, args, model, context_limit):
         )
         _begin(db, course, "mock_create", args)
         exam_plan.insert_generated(db, course, staged)
-        chosen, needs = exam_plan.draw(db, course, now, count, slots)
+        chosen, needs = exam_plan.draw(db, course, now, count, slots, timezone=args.get("timezone"))
     if needs["short"] or needs["any"]:
         exam_plan.seed(
             db, course, now, needs["short"] or needs["any"], args.get("lang") == "en"
         )
-        chosen, needs = exam_plan.draw(db, course, now, count, slots)
+        chosen, needs = exam_plan.draw(db, course, now, count, slots, timezone=args.get("timezone"))
     if not chosen or (slots and needs):
         raise LookupError("No matching paper")
     values = exam_plan.points(chosen, total, slots)
@@ -210,15 +210,12 @@ def closed_lock(db, course):
 
 def _begin(db, course, action, args):
     # Recheck inside the transaction, also after every provider round trip.
+    from . import sprint
+
     db.execute(
         "BEGIN" if action in ("mock_get", "mock_disputes") else "BEGIN IMMEDIATE"
     )
-    lock = closed_lock(db, course)
-    if lock and (
-        action not in ("mock_get", "mock_save", "mock_submit")
-        or lock["exam_id"] != args.get("exam_id")
-    ):
-        raise ValueError("Closed exam in progress")
+    sprint.guard(db, course, action, args)
 
 
 def can_view_media(db, course, exam_id, mid):
@@ -587,19 +584,19 @@ def _memory_text(exam, q, earned):
     )
 
 
-def _record_final(db, exam, q, earned, level):
+def _record_final(db, exam, q, earned, level, zone=None):
     mastery.record(
         db,
         exam["course"],
         q["question_id"],
         earned == q["points"],
-        dict(closed_book=exam["mode"] == "closed", uncertain=level < 4),
+        dict(closed_book=exam["mode"] == "closed", uncertain=level < 4, timezone=zone),
         kind="mock",
         source_id=q["id"],
     )
 
 
-def _grade(db, exam, items, online, auxiliary, en):
+def _grade(db, exam, items, online, auxiliary, en, zone):
     course = exam["course"]
     for q in items:
         local_tag, lines = _local(q, en)
@@ -612,7 +609,7 @@ def _grade(db, exam, items, online, auxiliary, en):
         level, tag = _rating(q, earned, local_tag)
         log_id = None
         papers.reveal(db, course, q["question_id"])
-        _record_final(db, exam, q, earned, level)
+        _record_final(db, exam, q, earned, level, zone)
         if level < 4:
             card = srs.record(
                 db,
@@ -622,6 +619,7 @@ def _grade(db, exam, items, online, auxiliary, en):
                 level,
                 mistake_tag=tag or None,
                 flagged=True,
+                timezone=zone,
             )
             log_id = db.execute(
                 "SELECT max(id) FROM review_logs WHERE card_id=?", (card["id"],)
@@ -734,7 +732,8 @@ def _adjudicate(db, exam, args):
         # even if the learner later adopted a full score or reviewed it again.
         db.execute(
             """UPDATE mock_items SET dispute_priority_log_id=(
-                SELECT max(id) FROM review_logs WHERE card_id=?) WHERE id=?""",
+                SELECT id FROM review_logs WHERE card_id=?
+                ORDER BY review_time_ms DESC,id DESC LIMIT 1) WHERE id=?""",
             (q["card_id"], item_id),
         )
         db.execute(
@@ -752,7 +751,7 @@ def _adjudicate(db, exam, args):
         local_tag, _ = _local(q, False)
         level, tag = _rating(q, earned, local_tag)
         if earned != q["earned_points"]:
-            _record_final(db, exam, q, earned, level)
+            _record_final(db, exam, q, earned, level, args.get("timezone"))
             srs.correct_mock_review(
                 db, exam["course"], q["review_log_id"], level, tag, level < 4
             )
@@ -867,6 +866,7 @@ def dispatch(
     if action == "mock_get" or exam["status"] == "submitted":
         return _view(db, exam)
     _check_revision(exam, data)
+    zone = mastery.user_zone(data.get("timezone")).key
     submitted_at = _now().isoformat()
     items = _items(db, exam)
     dual = _dual(data, bool(exam["dual_grade"]))
@@ -912,7 +912,7 @@ def dispatch(
         )
     elif has_drafts and not text_only and not online:
         warnings.append("手写内容已转写，阅卷模型不可用，本次采用本地核分。")
-    _grade(db, exam, items, online, auxiliary, data.get("lang") == "en")
+    _grade(db, exam, items, online, auxiliary, data.get("lang") == "en", zone)
     report = _report(db, exam, len(online), " ".join(warnings))
     db.execute(
         """UPDATE mock_exams SET status='submitted',submitted_at=?,score=?,report_json=?,

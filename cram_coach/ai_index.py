@@ -39,6 +39,10 @@ def _batch(db, data, course, stage, pages, catalog, cancel, counts):
     # A single-course snapshot restored beside another library may translate
     # every page id. Cache by ordered content and translate cited ids on reuse.
     fingerprint = dict(payload, pages=[dict(p, id=i) for i, p in enumerate(pages)])
+    try:
+        fingerprint["model_profile"] = providers.generation_profile(data, "index")
+    except (ValueError, TypeError, OSError) as exc:
+        raise Unavailable("索引模型配置不可用") from exc
     digest = sha256(
         (
             instruction + json.dumps(fingerprint, sort_keys=True, ensure_ascii=False)
@@ -66,39 +70,8 @@ def _batch(db, data, course, stage, pages, catalog, cancel, counts):
                 error = "索引模型处于 offline 模式"
             raise Unavailable
         error = "索引模型返回的章节或页码无效"
-        nodes = cards.parse_json(response["text"]).get("concepts")
-        allowed = {p["id"] for p in pages}
-        indexing._combine({}, nodes, allowed)
-        if len(nodes) > len(pages) * 8 or any(
-            len(n["prereqs"]) > 64 or len(n["pages"]) > len(pages) for n in nodes
-        ):
-            raise ValueError("Excessive graph")
-        if {p for n in nodes for p in n["pages"]} != allowed:
-            raise ValueError("Incomplete page coverage")
-        # Keep only the validated graph, never the prompt, raw response or warnings.
-        nodes = [
-            {
-                k: n[k]
-                for k in ("title", "chapter", "section", "stars", "pages", "prereqs")
-                if k in n
-            }
-            for n in nodes
-        ]
-        names = {n["title"] for n in nodes}
-        if any(set(n["prereqs"]) - names for n in nodes):
-            raise ValueError("Unknown prerequisite")
-        outline.schedule(
-            [
-                dict(
-                    id=n["title"],
-                    stars=n["stars"],
-                    mastery=0,
-                    assessment=0,
-                    prereqs=n["prereqs"],
-                )
-                for n in nodes
-            ],
-            False,
+        nodes = validate_batch(
+            cards.parse_json(response["text"]).get("concepts"), pages
         )
         encoded = json.dumps(nodes, ensure_ascii=False)
         encoded.encode()
@@ -108,6 +81,36 @@ def _batch(db, data, course, stage, pages, catalog, cancel, counts):
     db.commit()
     counts["new_batches"] += 1
     return nodes
+
+
+def validate_batch(nodes, pages):
+    """Apply the same citation and graph checks to transient and durable cache entries."""
+    allowed = {p["id"] for p in pages}
+    indexing._combine({}, nodes, allowed)
+    if len(nodes) > len(pages) * 8 or any(
+        len(n["prereqs"]) > 64 or len(n["pages"]) > len(pages) for n in nodes
+    ):
+        raise ValueError("Excessive graph")
+    if {p for n in nodes for p in n["pages"]} != allowed:
+        raise ValueError("Incomplete page coverage")
+    names = {n["title"] for n in nodes}
+    if any(set(n["prereqs"]) - names for n in nodes):
+        raise ValueError("Unknown prerequisite")
+    outline.schedule(
+        [
+            dict(
+                id=n["title"],
+                stars=n["stars"],
+                mastery=0,
+                assessment=0,
+                prereqs=n["prereqs"],
+            )
+            for n in nodes
+        ],
+        False,
+    )
+    fields = ("title", "chapter", "section", "stars", "pages", "prereqs")
+    return [{k: n[k] for k in fields if k in n} for n in nodes]
 
 
 def _summaries(db, course):

@@ -120,6 +120,6 @@ def test_existing_v5_backfill_and_bad_review_fallback(tmp_path, monkeypatch):
         initial = material_tier.list_tiers(conn, "Atlas")["files"]
         assert len(initial) == 1 and initial[0]["tier"] == "T0"
         for reply in ({"provider": "offline"}, {"provider": "cli", "text": "invalid"}):
-            monkeypatch.setattr(providers, "run", lambda *a, **kw: reply)
+            monkeypatch.setattr(providers, "run", lambda *a, reply=reply, **kw: reply)
             material_tier.review(conn, data, "Atlas", [(1, "final.md")])
             assert material_tier.list_tiers(conn, "Atlas")["files"] == initial

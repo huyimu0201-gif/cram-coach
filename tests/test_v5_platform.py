@@ -265,6 +265,8 @@ def test_snapshot_scope_roundtrip_collision_and_rollback(tmp_path):
     (src / "config.toml").write_text('[web]\napi_key="private-key"', encoding="utf8")
     sid = service.handle(src, "lesson_start", "Orbit", id=1)["session"]["id"]
     service.handle(src, "tutor_reply", "Orbit", session_id=sid, message="每排格数相乘")
+    service.handle(src, "tutor_reply", "Orbit", session_id=sid, message="3 × 4")
+    service.handle(src, "tutor_reply", "Orbit", session_id=sid, message="12")
     service.handle(src, "tutor_reply", "Orbit", session_id=sid, message="16")
     service.handle(src, "mock_create", "Orbit", count=1)
     full = snapshots.backup(src)
@@ -387,6 +389,8 @@ def test_http_sentinel_and_noise_firewall(tmp_path):
         assert lesson["problem"]["snippet"]["language"] == "http"
         sid = lesson["session"]["id"]
         run("tutor_reply", session_id=sid, message="先看请求行")
+        run("tutor_reply", session_id=sid, message="请求行里有方法和路径")
+        run("tutor_reply", session_id=sid, message="GET\n/guide\nbulletin.example")
         graded = run("tutor_reply", session_id=sid, message="GET")
         assert graded["grading"]["score"] == 40 and not graded["passed"]
         assert run("tutor_state", session_id=sid)["grading"] == graded["grading"]
@@ -439,7 +443,14 @@ def test_http_kit_filters_and_boundaries(tmp_path, monkeypatch):
         run("setup", exam="2020-01-02")
         card = run("review_queue")["cards"][0]
         assert not run("review_queue", only_mistakes=True)["cards"]
-        run("review", card_id=card["id"], mastery_level=1, note="PrivateNote")
+        reviewed = run("review", card_id=card["id"], mastery_level=1, note="PrivateNote")
+        assert reviewed["card"]["post_exam"]
+        # The failed card is due after its relearning step, even post-exam.
+        # Advance that step explicitly before exercising the red-card filters.
+        with closing(db.connect(tmp_path)) as conn, conn:
+            conn.execute(
+                "UPDATE srs_cards SET due_at='2000-01-01' WHERE id=?", (card["id"],)
+            )
         run("flashcards")
         filters = dict(only_mistakes=True, min_stars=3)
         due = run("review_queue", limit=1, **filters)["cards"]

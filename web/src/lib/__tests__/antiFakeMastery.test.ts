@@ -61,14 +61,17 @@ describe('closed-book checklist', () => {
     });
     expect(scoreChecklist(points, new Set([0, 1, 2, 3]))).toMatchObject({ score: 100, perfect: true, redCard: false });
   });
-  it('groups excess facts and never treats missing content as mastered', () => {
+  it('preserves all facts and never invents a core point or treats missing content as mastered', () => {
     const points = splitScoringPoints('定义；前提；推导；应用；例子；核心结论');
-    expect(points).toHaveLength(5);
+    expect(points).toHaveLength(6);
+    expect(points.filter(p => p.core).map(p => p.text)).toEqual(['核心结论']);
     expect(points.at(-1)?.text).toContain('核心结论');
     expect(splitScoringPoints('第一，第二，第三')).toHaveLength(3);
     expect(splitScoringPoints('1.定义 2.公式 3.结论').map(p => p.text)).toEqual(['定义', '公式', '结论']);
     expect(splitScoringPoints('f(x) = 3.14 * (x + 2)')[0].text).toBe('f(x) = 3.14 * (x + 2)');
-    expect(splitScoringPoints('a - b * c')).toEqual([{ id: 0, text: 'a - b * c', core: true }]);
+    expect(splitScoringPoints('a - b * c')).toEqual([{ id: 0, text: 'a - b * c', core: false }]);
+    expect(splitScoringPoints('a；b；c；d；e；f；g；h').every(p => !p.core)).toBe(true);
+    expect(splitScoringPoints('f(x, y) = x + y')).toHaveLength(1);
     expect(scoreChecklist([], []).perfect).toBe(false);
   });
 

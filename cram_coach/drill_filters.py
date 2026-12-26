@@ -1,7 +1,20 @@
 """Shared predicates for the dashboard, due cards and six-step practice."""
 
+from datetime import date
+
+# Only an explicit decision to review a dispute promotes it over other flags.
 DISPUTED = "EXISTS(SELECT 1 FROM mock_items i WHERE i.dispute_priority_log_id=l.id)"
 RED = f"(l.flagged OR l.mastery_level<=2 OR {DISPUTED})"
+MAX_REVIEW_MS = (date(9899, 1, 1) - date(1970, 1, 1)).days * 86_400_000
+
+
+def latest_review(alias):
+    """One range lookup in review_chronology, even after an older offline sync."""
+    if alias not in ("s", "c"):
+        raise ValueError("Unknown card alias")
+    return f"""(SELECT id FROM review_logs WHERE card_id={alias}.id
+        AND review_time_ms>=0 AND review_time_ms<{MAX_REVIEW_MS}
+        ORDER BY review_time_ms DESC,id DESC LIMIT 1)"""
 
 
 def parse(args):
@@ -24,7 +37,7 @@ def questions(course, mistakes, stars):
         where += f""" AND q.id IN (
           WITH reviewed AS (
             SELECT s.question_id,{RED} red FROM available_cards s JOIN review_logs l
-              ON l.id=(SELECT max(id) FROM review_logs WHERE card_id=s.id)
+              ON l.id={latest_review("s")}
             WHERE s.course=? AND s.question_id IS NOT NULL
           )
           SELECT question_id FROM reviewed WHERE red

@@ -6,11 +6,12 @@ import threading
 from contextlib import closing
 from . import __version__
 from .db import connect, config
+from .embeddings import retrieval_policy
 from .ingest import empty_stats, ingest, roots, source_dir
 from .search import page, search
 from . import indexing, learn, little, memory, mock_exam, outline, srs, tutor, vision
 from .graph import graph
-from . import ai_index, evidence, lenses, papers, sprint
+from . import ai_index, course_lifecycle, evidence, lenses, papers, sprint, time_machine
 
 
 class DraftError(ValueError):
@@ -24,8 +25,7 @@ class DraftError(ValueError):
 def setup(db, course, args):
     if "exam_date" in args:
         args["exam"] = args["exam_date"]
-    if not course.strip() or len(course) > 120 or not course.isprintable():
-        raise ValueError("Invalid course")
+    course_lifecycle.validate_name(course)
     db.execute("INSERT OR IGNORE INTO courses(name) VALUES (?)", (course,))
     for key in (
         "template",
@@ -76,6 +76,35 @@ def check_course(db, course):
         raise LookupError("Unknown course")
 
 
+def _catalog(db, course, action, args):
+    """Serve an indexed library under a read snapshot, even during a review."""
+
+    def active():
+        sprint.guard(db, course, action, args)
+        row = db.execute(
+            "SELECT status FROM courses WHERE name=?", (course,)
+        ).fetchone()
+        if not row:
+            raise LookupError("Unknown course")
+        return row["status"] == "active"
+
+    db.execute("BEGIN")
+    if active() and outline.unassigned(db, course):
+        # Never upgrade a stale read snapshot. Recheck both permissions and
+        # pending work under the writer lock in case another tab got there first.
+        db.rollback()
+        db.execute("BEGIN IMMEDIATE")
+        if active():
+            outline.index(db, course)
+    if action == "tree":
+        return indexing.tree(db, course)
+    if action == "graph":
+        return graph(db, course)
+    return outline.overview(
+        db, course, action == "panorama", args.get("offset", 0), args=args
+    )
+
+
 def _doctor_options(params):
     return {
         k: params[k]
@@ -84,6 +113,7 @@ def _doctor_options(params):
     }
 
 
+@retrieval_policy
 def handle(data, action, course="", *, _pool=None, **args):
     from . import providers
 
@@ -111,6 +141,10 @@ def handle(data, action, course="", *, _pool=None, **args):
 
         return ingest_preview(data, args["path"], args.get("safe", False), config(data))
     with _pool.lease() if _pool is not None else closing(connect(data)) as db, db:
+        if action in time_machine.ACTIONS:
+            return time_machine.dispatch(db, data, action, args)
+        if action in course_lifecycle.ACTIONS:
+            return course_lifecycle.dispatch(db, data, action, course, args)
         if action in lenses.MANAGEMENT:
             return lenses.manage(db, action, args)
         if action == "lens_run" and not course:
@@ -130,9 +164,16 @@ def handle(data, action, course="", *, _pool=None, **args):
             db.execute("BEGIN")
             check_course(db, course)
             if action == "dashboard":
-                return sprint.dashboard(db, course, args.get("cram_24h_mode", False))
+                return sprint.dashboard(
+                    db,
+                    course,
+                    args.get("cram_24h_mode", False),
+                    timezone=args.get("timezone"),
+                )
             lock = mock_exam.closed_lock(db, course)
             return dict(locked=bool(lock), exam=lock)
+        if action in ("tree", "graph", "outline", "panorama"):
+            return _catalog(db, course, action, args)
         if course:
             sprint.guard(db, course, action, args)
         if action in ("grade", "tutor_reply") and args.get("media_id") is not None:
@@ -191,6 +232,8 @@ def handle(data, action, course="", *, _pool=None, **args):
                     break
             return dict(results=rows[:100], truncated=len(rows) > 100, evidence_hops=[])
         if action == "search":
+            db.execute("BEGIN")
+            sprint.guard(db, course, action, args)
             rows = search(db, course, args["query"])
             if not rows:
                 raise LookupError("未覆盖 / No coverage")
@@ -255,7 +298,11 @@ def handle(data, action, course="", *, _pool=None, **args):
             if action == "t0_attempt":
                 return mastery.submit(db, course, args)
             return mastery.progress(
-                db, course, args.get("cram_24h_mode", False), args.get("limit", 10)
+                db,
+                course,
+                args.get("cram_24h_mode", False),
+                args.get("limit", 10),
+                timezone=args.get("timezone"),
             )
         if action == "search_evidence":
             from . import retrieval
@@ -293,20 +340,34 @@ def handle(data, action, course="", *, _pool=None, **args):
             return tutor.dispatch(db, data, course, action, args)
         if action in mock_exam.ACTIONS:
             return mock_exam.dispatch(db, course, action, args)
-        if action in ("review_queue", "mistake_radar"):
+        if action == "srs_optimize":
+            return srs.dispatch(db, course, action, args)
+        if action == "status":
             db.execute("BEGIN")
             sprint.guard(db, course, action, args)
+            return study(db, course, action, **args)
+        if action in (
+            "review_queue",
+            "mistake_radar",
+            "exam_readiness",
+            "priority_queue",
+        ):
+            db.execute("BEGIN")
+            sprint.guard(db, course, action, args)
+            if action == "priority_queue":
+                return learn.dispatch(db, data, course, action, args)
             return srs.dispatch(db, course, action, args)
         db.execute("BEGIN IMMEDIATE")
-        if action in ("review", "graph"):
-            sprint.guard(db, course, action, args)
+        # The course can be archived or locked between the preflight and this write.
+        sprint.guard(db, course, action, args)
         if action == "drill":
-            sprint.guard(db, course, action, args)
-            if "concept_id" in args:
+            if args.get("concept_id") is not None:
                 return learn.dispatch(
                     db, data, course, "practice", dict(args, id=args["concept_id"])
                 )
-            current = study(db, course, "status")
+            if "question_id" in args:
+                return study(db, course, "drill", **args)
+            current = study(db, course, "status", **args)
             if current["step"] in (0, 6):
                 return study(db, course, "next", **args)
             return current
@@ -322,11 +383,6 @@ def handle(data, action, course="", *, _pool=None, **args):
             )
         if action == "concept_edit":
             return indexing.edit(db, course, args)
-        if action == "tree":
-            outline.index(db, course)
-            return indexing.tree(db, course)
-        if action == "graph":
-            return graph(db, course)
         if action in srs.ACTIONS:
             return srs.dispatch(db, course, action, args)
         if action in learn.ACTIONS:
@@ -339,6 +395,7 @@ def handle(data, action, course="", *, _pool=None, **args):
         return result
 
 
+@retrieval_policy
 def model(data, task, course="", cancel=None, on_delta=None, **kwargs):
     event = cancel or threading.Event()
     if course:
@@ -474,7 +531,13 @@ def _model(data, task, course, event, on_delta, **kwargs):
     else:
         if task not in ("bridge", "explain", "grade", "variant", "rubric", "diagnose"):
             raise ValueError("Invalid task")
-        state = handle(data, "status", course, lang=kwargs.get("lang"))
+        state = handle(
+            data,
+            "status",
+            course,
+            lang=kwargs.get("lang"),
+            timezone=kwargs.get("timezone"),
+        )
         if state["step"] < 4:
             raise ValueError("Submit intuition first")
         material = {
@@ -500,11 +563,12 @@ def _model(data, task, course, event, on_delta, **kwargs):
                     (course, state["id"]),
                 ).fetchone()[0]
             material.update(
-                memory=memory.context(db, course),
                 question_id=state["id"],
                 concept_id=state.get("practice_concept"),
             )
-            if task == "explain":
+            if state["step"] >= 5:
+                material["memory"] = memory.context(db, course)
+            if task == "explain" and state["step"] >= 5:
                 from . import retrieval
 
                 material.update(
@@ -525,6 +589,29 @@ def _model(data, task, course, event, on_delta, **kwargs):
                 ).fetchone()
                 if row:
                     material["response"] = row[0]
+    # Do not put a hidden solution in prompt exports, evidence, or a streamed
+    # model completion. A step-four learner only receives a bounded local cue.
+    if task in ("explain", "diagnose") and state["step"] == 4:
+        from . import mastery
+
+        cue = "\n".join(state["derivation"])
+        if task == "diagnose":
+            cue = (
+                "What is known, and which relation connects it to the target?"
+                if kwargs.get("lang") == "en"
+                else "已知量和目标量分别是什么？先写出连接它们的一条关系。"
+            )
+        if event.is_set():
+            return dict(error="Cancelled")
+        with closing(connect(data)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            sprint.guard(db, course, task, kwargs)
+            mastery.used_hint(db, course, state["id"], previous_attempt)
+        if on_delta:
+            on_delta(cue)
+        return dict(
+            text=cue, provider="offline", warning="", sources=[], evidence_hops=[]
+        )
     result = providers.run(
         data,
         task,
@@ -560,6 +647,7 @@ def _model(data, task, course, event, on_delta, **kwargs):
 
         with closing(connect(data)) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            sprint.guard(db, course, "explain", kwargs)
             mastery.used_hint(db, course, state["id"], previous_attempt)
     return result
 
@@ -567,6 +655,7 @@ def _model(data, task, course, event, on_delta, **kwargs):
 INDEX_TASKS = {"ingest", "sync", "index", "paper_split"}
 
 
+@retrieval_policy
 def import_course(
     db, data, course, action, args, *, progress=None, background=None, cancel=None
 ):
@@ -576,6 +665,11 @@ def import_course(
     mode = args.get("index_mode", "auto")
     if mode not in ("auto", "directory", "ai"):
         raise ValueError("Invalid index mode")
+    if (
+        args.get("recognize_scans") is not None
+        and type(args["recognize_scans"]) is not bool
+    ):
+        raise ValueError("Expected boolean recognize_scans")
     totals = {} if action in ("index", "paper_split") else empty_stats()
     if action == "ingest":
         if ("paths" in args) == ("path" in args):
@@ -640,23 +734,38 @@ def import_course(
             and any(r["role"] == "paper" for r in totals["paper_candidates"])
         )
     )
-    if background and (mode != "directory" or split):
+    if background and (mode != "directory" or split or args.get("recognize_scans")):
         return totals | background(
             dict(
                 task="paper_split" if split else "index",
                 course=course,
                 index_mode=mode,
+                recognize_scans=args.get("recognize_scans"),
                 offline=bool(args.get("offline")),
+                **(
+                    {"_scan_import": True}
+                    if split and action in ("ingest", "sync")
+                    else {}
+                ),
                 **({"_tier_batch": tier_batch} if mode == "ai" and tier_batch else {}),
             )
         )
+    # A paper-only request must never send unrelated course images to a model.
+    # Only the continuation of an import can also cover public material here.
+    scans = None
+    if action != "paper_split" or args.get("_scan_import"):
+        scans = vision.recognize_pending(db, data, course, args, progress, cancel)
+    if scans:
+        totals["scan_recognition"] = scans
+        if "questions" in totals:
+            totals["questions"] += scans["questions"]
     if mode == "ai" and not args.get("offline") and tier_batch:
         from . import material_tier
 
         material_tier.review(db, data, course, tier_batch, cancel)
         totals["new_t0_detected"] = _new_t0(db, course, tier_batch)
     if split:
-        report = papers.split(db, course, args, progress)
+        report = papers.split(db, course, args, progress, data=data, cancel=cancel)
         if action == "paper_split":
             totals.update(report)
         else:
